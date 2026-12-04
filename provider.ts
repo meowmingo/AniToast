@@ -656,24 +656,73 @@ class Provider {
     }
     const html = await response.text();
 
-    // player.src({ type: "video/mp4", src: "https://.../video.mp4" }) or a JSON "src"
-    const match =
-      html.match(/\bsrc\s*:\s*["']([^"']+\.mp4[^"']*)["']/i) ||
-      html.match(/"src"\s*:\s*"([^"]+\.mp4[^"]*)"/i) ||
-      html.match(/<source\b[^>]*src=["']([^"']+\.mp4[^"']*)["']/i) ||
-      html.match(/(https?:\/\/[^"'\s<>\\]+\.mp4(?:\?[^"'\s<>\\]*)?)/i);
-    if (!match) {
-      console.error(`[AniToast] Mp4Upload: no .mp4 URL in the embed page (length ${html.length})`);
+    // The player setup is often packed (eval(function(p,a,c,k,e,d)...)): unpack it.
+    const unpacked = this.unpackPacked(html);
+    const url = this.findMp4File(html + "\n" + unpacked);
+    if (!url) {
+      const at = Math.max(0, html.search(/player\.src|\bsources\b|eval\(function\(p,a,c,k/));
+      console.error(
+        `[AniToast] Mp4Upload: no video file found (page length ${html.length}, packed scripts ${unpacked ? "yes" : "no"}): ` +
+          html.slice(at, at + 400).replace(/\s+/g, " ")
+      );
       return { videoSources: [], referer: "https://www.mp4upload.com/" };
     }
 
-    const url = this.decodeHtmlEntities(match[1].replace(/\\\//g, "/"));
     console.log(`[AniToast] Mp4Upload file: ${url.split("?")[0]}`);
     return {
       videoSources: [{ url, type: "mp4", quality: "auto", subtitles: [] }],
       // Mp4Upload only serves the file with its own site as referer.
       referer: "https://www.mp4upload.com/",
     };
+  }
+
+  /**
+   * The video file in a player page: a full URL whose path ends in ".mp4"
+   * (followed by a quote, "?" or the end, so "www.mp4upload.com" itself never
+   * counts). Mp4Upload's file servers look like a4.mp4upload.com:183/d/.../video.mp4.
+   */
+  findMp4File(text: string): string {
+    const found: string[] = [];
+    const re = /https?:(?:\\?\/){2}[^"'\s<>()]+?\.mp4(?=[?#"'\s<>\\,);]|$)(?:\?[^"'\s<>\\)]*)?/gi;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      const url = this.decodeHtmlEntities(match[0].replace(/\\\//g, "/"));
+      if (found.indexOf(url) === -1) found.push(url);
+    }
+    const score = (url: string) =>
+      (/\/d\//.test(url) ? 2 : 0) + (/^https?:\/\/[^/]+:\d+\//.test(url) ? 1 : 0) + (/\/video\.mp4(?:$|\?)/.test(url) ? 1 : 0) -
+      (/^https?:\/\/(?:www\.)?mp4upload\.com\/(?!d\/)/i.test(url) ? 5 : 0);
+    let best = "";
+    for (const url of found) if (!best || score(url) > score(best)) best = url;
+    return best;
+  }
+
+  /** Unpacks Dean Edwards' packer: eval(function(p,a,c,k,e,d){...}('code',radix,count,'words'.split('|'))). */
+  unpackPacked(html: string): string {
+    const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\(\s*'([\s\S]*?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]*?)'\.split\('\|'\)/g;
+    let out = "";
+    let match;
+    while ((match = re.exec(html)) !== null) {
+      const code = match[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+      const radix = parseInt(match[2], 10);
+      const words = match[4].split("|");
+      if (!radix || radix > 62) continue;
+      const decode = (word: string) => {
+        let n = 0;
+        for (const ch of word) {
+          const digit = alphabet.indexOf(ch);
+          if (digit < 0 || digit >= radix) return -1;
+          n = n * radix + digit;
+        }
+        return n;
+      };
+      out += code.replace(/\b\w+\b/g, (word: string) => {
+        const index = decode(word);
+        return index >= 0 && index < words.length && words[index] ? words[index] : word;
+      }) + "\n";
+    }
+    return out;
   }
 
   // =================================================================== Byse
