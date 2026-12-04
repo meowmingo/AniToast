@@ -29,6 +29,9 @@ type PlayerMeta = { title: string; nonce: string; ajaxUrl: string; servers: { id
 type Resolved = { videoSources: VideoSource[]; referer: string };
 
 class Provider {
+  // Shown in the log lines, so a log tells which version Seanime actually ran.
+  version: string = "1.2.2";
+
   base: string = "https://www.animetoast.cc";
   userAgent: string =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -98,7 +101,7 @@ class Provider {
   async findEpisodes(id: string): Promise<EpisodeDetails[]> {
     try {
       const seriesUrl = `${this.base}/${String(id).replace(/^\/+|\/+$/g, "")}/`;
-      console.log(`[AniToast] Fetching episode list for ${seriesUrl}`);
+      console.log(`[AniToast] v${this.version}: fetching episode list for ${seriesUrl}`);
       const pageHtml = await this.fetchPage(seriesUrl, `${this.base}/`);
 
       // Server tabs: the episode numbers from the "Ep. N" links of all tabs.
@@ -154,7 +157,7 @@ class Provider {
 
   async findEpisodeServer(episode: EpisodeDetails, server: string): Promise<EpisodeServer> {
     const requestedServer = String(server || "voe").trim().toLowerCase();
-    console.log(`[AniToast] Resolving episode ${episode?.number ?? "?"} with requested server "${requestedServer}"`);
+    console.log(`[AniToast] v${this.version}: resolving episode ${episode?.number ?? "?"} with requested server "${requestedServer}"`);
     if (!this.serverLabels[requestedServer]) {
       throw new Error(`Server ${server} is not supported`);
     }
