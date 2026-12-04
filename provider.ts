@@ -16,7 +16,7 @@
  *     numeric server id taken from the player's server dropdown.
  * This provider reads whichever layout a show's page has.
  *
- * Servers: voe, byse (Filemoon's player), vidmoly, mp4upload.
+ * Servers: voe, byse (Filemoon's player), vidmoly, doodstream, mp4upload.
  */
 
 /** One server tab of the tab layout and its episode links. */
@@ -38,6 +38,7 @@ class Provider {
     voe: /\bvoe\b/i,
     byse: /byse|fmoon|filemoon/i,
     vidmoly: /vidm/i,
+    doodstream: /dood/i,
     mp4upload: /mp4/i,
   };
 
@@ -46,7 +47,7 @@ class Provider {
 
   getSettings(): Settings {
     return {
-      episodeServers: ["voe", "byse", "vidmoly", "mp4upload"],
+      episodeServers: ["voe", "byse", "vidmoly", "doodstream", "mp4upload"],
       supportsDub: true,
     };
   }
@@ -181,6 +182,7 @@ class Provider {
     if (requestedServer === "voe") result = await this.resolveVoe(embedUrl, seriesUrl, episodeNumber);
     else if (requestedServer === "byse") result = { videoSources: await this.extractByseSources(embedUrl.toString()), referer: embedUrl.toString() };
     else if (requestedServer === "vidmoly") result = await this.resolveVidmoly(embedUrl, seriesUrl);
+    else if (requestedServer === "doodstream") result = await this.resolveDoodStream(embedUrl, seriesUrl);
     else result = await this.resolveMp4Upload(embedUrl, seriesUrl);
 
     const videoSources = result.videoSources;
@@ -292,28 +294,48 @@ class Provider {
     return tabs;
   }
 
-  /** The hoster embed URL on an episode page ("" if none). */
+  /**
+   * The hoster embed URL on an episode page ("" if none). The player area holds
+   * an iframe, or on some shows only a link to the hoster with a preview image
+   * (<a href="https://voe.sx/abc123"><img ...></a>).
+   */
   findEmbed(html: string, server: string): string {
     const hostPatterns: { [server: string]: RegExp } = {
       voe: /voe|\/e\/[a-z0-9]+/i,
       byse: /byse|filemoon|\/[a-z]\/[a-z0-9]+/i,
       vidmoly: /vidmoly/i,
+      doodstream: /dood|d0o0d|d000d|ds2play/i,
       mp4upload: /mp4upload/i,
     };
-    const candidates = [];
-    const playerAt = html.indexOf('id="player-embed"');
-    const areas = playerAt >= 0 ? [html.slice(playerAt), html] : [html];
-    for (const area of areas) {
-      const re = /<iframe\b[^>]*?\b(?:data-src|src)\s*=\s*["']([^"']+)["']/gi;
+    const candidates: string[] = [];
+    const collect = (text: string, re: RegExp) => {
       let match;
-      while ((match = re.exec(area)) !== null) {
-        const src = this.decodeHtmlEntities(match[1]).trim();
-        if (/^(?:https?:)?\/\//i.test(src) && candidates.indexOf(src) === -1) candidates.push(src);
+      while ((match = re.exec(text)) !== null) {
+        let src = this.decodeHtmlEntities(match[1]).trim();
+        if (src.startsWith("//")) src = `https:${src}`;
+        if (!/^https?:\/\//i.test(src) || /animetoast\./i.test(src) || /\.(?:png|jpe?g|gif|webp)(?:$|\?)/i.test(src)) continue;
+        if (candidates.indexOf(src) === -1) candidates.push(src);
       }
-      if (candidates.length > 0) break;
+    };
+    const iframes = () => /<iframe\b[^>]*?\b(?:data-src|src)\s*=\s*["']([^"']+)["']/gi;
+
+    const playerAt = html.indexOf('id="player-embed"');
+    if (playerAt >= 0) {
+      const area = (html.slice(playerAt).match(/^[^>]*>([\s\S]*?)<\/div>/) || ["", html.slice(playerAt, playerAt + 3000)])[1];
+      collect(area, iframes());
+      collect(area, /<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["']/gi);
     }
+    if (candidates.length === 0) collect(html, iframes());
+
     const pick = candidates.find(src => hostPatterns[server].test(src)) || candidates[0] || "";
-    return pick.startsWith("//") ? `https:${pick}` : pick;
+    return pick ? this.embedForm(pick, server) : "";
+  }
+
+  /** Hoster page URL -> its embed URL: voe.sx/<id> -> voe.sx/e/<id>, dood.../d/<id> -> .../e/<id>. */
+  embedForm(link: string, server: string): string {
+    if (server === "voe") return link.replace(/^(https?:\/\/[^/]+)\/(?!e\/)([a-z0-9]+)\/?(?=$|[?#])/i, "$1/e/$2");
+    if (server === "doodstream") return link.replace(/^(https?:\/\/[^/]+)\/d\//i, "$1/e/");
+    return link;
   }
 
   decodeHtmlEntities(value: any): string {
@@ -563,6 +585,60 @@ class Provider {
     return videoSources;
   }
 
+  // ============================================================= DoodStream
+
+  /**
+   * DoodStream: the embed page names a "/pass_md5/..." URL that returns the
+   * file's base URL; the playable URL is that base + 10 random characters +
+   * "?token=<last part of the pass_md5 path>&expiry=<now>".
+   */
+  async resolveDoodStream(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
+    const pageUrl = embedUrl.toString();
+    const response = await fetch(pageUrl, {
+      headers: {
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Referer: seriesUrl,
+        "User-Agent": this.userAgent,
+      },
+      timeout: 35,
+    });
+    console.log(`[AniToast] DoodStream embed response: HTTP ${response.status} ${response.statusText || ""}`.trim());
+    if (!response.ok) {
+      throw new Error(`DoodStream request failed: ${response.status} ${response.statusText}`);
+    }
+    const html = await response.text();
+    const finalUrl = response.url || pageUrl;
+    const origin = new URL(finalUrl).origin;
+
+    const pass = html.match(/\/pass_md5\/[^'"\s<>]+/);
+    if (!pass) {
+      console.error(`[AniToast] DoodStream: no pass_md5 link in the embed page (length ${html.length})`);
+      return { videoSources: [], referer: `${origin}/` };
+    }
+
+    const passResponse = await fetch(origin + pass[0], {
+      headers: { Referer: finalUrl, "User-Agent": this.userAgent },
+      timeout: 35,
+    });
+    const base = String(await passResponse.text()).trim();
+    if (!/^https?:\/\//i.test(base)) {
+      console.error(`[AniToast] DoodStream: pass_md5 returned no URL (HTTP ${passResponse.status}): ${base.slice(0, 80)}`);
+      return { videoSources: [], referer: `${origin}/` };
+    }
+
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let random = "";
+    for (let i = 0; i < 10; i++) random += chars.charAt(Math.floor(Math.random() * chars.length));
+    const token = pass[0].split("/").pop() || "";
+    const url = `${base}${random}?token=${token}&expiry=${Date.now()}`;
+    console.log(`[AniToast] DoodStream file: ${url.split("?")[0].replace(/^(https?:\/\/[^/]+).*/, "$1")}/...`);
+    return {
+      videoSources: [{ url, type: "mp4", quality: "auto", subtitles: [] }],
+      // DoodStream only serves the file with its own site as referer.
+      referer: `${origin}/`,
+    };
+  }
+
   // ============================================================== Mp4Upload
 
   async resolveMp4Upload(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
@@ -592,6 +668,7 @@ class Provider {
     }
 
     const url = this.decodeHtmlEntities(match[1].replace(/\\\//g, "/"));
+    console.log(`[AniToast] Mp4Upload file: ${url.split("?")[0]}`);
     return {
       videoSources: [{ url, type: "mp4", quality: "auto", subtitles: [] }],
       // Mp4Upload only serves the file with its own site as referer.
