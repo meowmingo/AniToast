@@ -30,7 +30,7 @@ type Resolved = { videoSources: VideoSource[]; referer: string };
 
 class Provider {
   // Shown in the log lines, so a log tells which version Seanime actually ran.
-  version: string = "1.2.3";
+  version: string = "1.2.4";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
@@ -216,9 +216,19 @@ class Provider {
       throw new Error(`Episode ${episodeNumber} is not available on ${tab.name}`);
     }
 
-    const linkUrl = new URL(link.href, seriesUrl).toString();
+    let linkUrl = new URL(link.href, seriesUrl).toString();
     console.log(`[AniToast] Tab "${tab.name}", episode ${episodeNumber}: ${linkUrl}`);
-    const linkHtml = await this.fetchPage(linkUrl, seriesUrl);
+    let linkHtml = await this.fetchPage(linkUrl, seriesUrl);
+
+    // Some shows link from the player area to an in-between AnimeToast page
+    // (e.g. /16971-2/?link=0) that holds the actual hoster player.
+    for (let hop = 0; hop < 2; hop++) {
+      const next = this.innerPlayerPage(linkHtml, linkUrl);
+      if (!next) break;
+      console.log(`[AniToast] Player is on another AnimeToast page: ${next}`);
+      linkHtml = await this.fetchPage(next, linkUrl);
+      linkUrl = next;
+    }
 
     const embed = this.findEmbed(linkHtml, requestedServer);
     if (embed) return new URL(embed, linkUrl);
@@ -228,8 +238,8 @@ class Provider {
       return this.embedFromPlayer(linkHtml, requestedServer, episodeNumber, linkUrl);
     }
 
-    const at = linkHtml.indexOf('id="player-embed"');
-    console.error(`[AniToast] No embed found on ${linkUrl}; player area: ${at >= 0 ? linkHtml.slice(at, at + 400).replace(/\s+/g, " ") : "missing"}`);
+    const area = this.playerArea(linkHtml);
+    console.error(`[AniToast] No embed found on ${linkUrl}; player area: ${area ? area.slice(0, 400).replace(/\s+/g, " ") : "missing"}`);
     throw new Error(`No ${requestedServer} embed found for episode ${episodeNumber}`);
   }
 
@@ -322,16 +332,44 @@ class Provider {
     };
     const iframes = () => /<iframe\b[^>]*?\b(?:data-src|src)\s*=\s*["']([^"']+)["']/gi;
 
-    const playerAt = html.indexOf('id="player-embed"');
-    if (playerAt >= 0) {
-      const area = (html.slice(playerAt).match(/^[^>]*>([\s\S]*?)<\/div>/) || ["", html.slice(playerAt, playerAt + 3000)])[1];
+    const area = this.playerArea(html);
+    if (area) {
       collect(area, iframes());
       collect(area, /<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["']/gi);
     }
-    if (candidates.length === 0) collect(html, iframes());
+    if (candidates.length === 0 && !this.innerPlayerPage(html, this.base)) collect(html, iframes());
 
     const pick = candidates.find(src => hostPatterns[server].test(src)) || candidates[0] || "";
     return pick ? this.embedForm(pick, server) : "";
+  }
+
+  /** The contents of the #player-embed area ("" if the page has none). */
+  playerArea(html: string): string {
+    const at = html.indexOf('id="player-embed"');
+    if (at < 0) return "";
+    return (html.slice(at).match(/^[^>]*>([\s\S]*?)<\/div>/) || ["", html.slice(at, at + 3000)])[1];
+  }
+
+  /**
+   * An AnimeToast page that the player area links to instead of a hoster
+   * (<a href="https://www.animetoast.cc/16971-2/?link=0"><img ...></a>), or "".
+   */
+  innerPlayerPage(html: string, pageUrl: string): string {
+    const area = this.playerArea(html);
+    const re = /<(?:a|iframe)\b[^>]*?\b(?:href|data-src|src)\s*=\s*["']([^"']+)["']/gi;
+    let match;
+    while ((match = re.exec(area)) !== null) {
+      try {
+        const url = new URL(this.decodeHtmlEntities(match[1]).trim(), pageUrl);
+        if (!/(^|\.)animetoast\.[a-z]+$/i.test(url.hostname) || !/[?&]link=\d+/.test(url.search)) continue;
+        url.protocol = "https:";
+        const target = url.toString();
+        if (target !== pageUrl) return target;
+      } catch (_error) {
+        // not a URL
+      }
+    }
+    return "";
   }
 
   /** Hoster page URL -> its embed URL: voe.sx/<id> -> voe.sx/e/<id>, dood.../d/<id> -> .../e/<id>. */
