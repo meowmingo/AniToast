@@ -30,7 +30,7 @@ type Resolved = { videoSources: VideoSource[]; referer: string };
 
 class Provider {
   // Shown in the log lines, so a log tells which version Seanime actually ran.
-  version: string = "1.2.2";
+  version: string = "1.2.3";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
@@ -341,6 +341,35 @@ class Provider {
     return link;
   }
 
+  /** The <title> of a page ("" if none). */
+  pageTitle(html: string): string {
+    const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    return m ? this.decodeHtmlEntities(m[1]).replace(/\s+/g, " ").trim() : "";
+  }
+
+  /** A hoster's "this video is gone" message (page title or first heading), or "". */
+  removedNotice(html: string): string {
+    const heading = (html.match(/<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/i) || ["", ""])[1];
+    for (const text of [this.pageTitle(html), this.decodeHtmlEntities(heading.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim()]) {
+      if (/\b(?:video|file)\b[^.]{0,40}\b(?:removed|deleted|not found|no longer available|unavailable|expired)\b|\bnot found\b/i.test(text)) return text;
+    }
+    return "";
+  }
+
+  /** Destination of a meta refresh or script redirect ("location = ..."), or "" if none. */
+  pageRedirect(html: string, base: string): string {
+    const meta = html.match(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*?url=['"]?([^"'>\s;]+)/i);
+    const script = html.match(/location(?:\.href)?\s*=\s*["']([^"']+)["']|location\.(?:replace|assign)\(\s*["']([^"']+)["']/i);
+    const target = meta ? meta[1] : script ? script[1] || script[2] : "";
+    if (!target) return "";
+    try {
+      const url = new URL(this.decodeHtmlEntities(target), base);
+      return url.protocol === "https:" && url.toString() !== base ? url.toString() : "";
+    } catch (_error) {
+      return "";
+    }
+  }
+
   decodeHtmlEntities(value: any): string {
     return String(value)
       .replace(/&#x([0-9a-f]+);/gi, (_match, code) => String.fromCharCode(parseInt(code, 16)))
@@ -609,13 +638,40 @@ class Provider {
     if (!response.ok) {
       throw new Error(`DoodStream request failed: ${response.status} ${response.statusText}`);
     }
-    const html = await response.text();
-    const finalUrl = response.url || pageUrl;
+    let html = await response.text();
+    let finalUrl = response.url || pageUrl;
+
+    // Some DoodStream mirrors answer with a small page that forwards to another
+    // DoodStream domain (meta refresh or script); follow that once.
+    if (!/\/pass_md5\//.test(html)) {
+      const next = this.pageRedirect(html, finalUrl);
+      if (next) {
+        console.log(`[AniToast] DoodStream: following redirect to ${new URL(next).origin}`);
+        const forwarded = await fetch(next, {
+          headers: {
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Referer: finalUrl,
+            "User-Agent": this.userAgent,
+          },
+          timeout: 35,
+        });
+        if (forwarded.ok) {
+          html = await forwarded.text();
+          finalUrl = forwarded.url || next;
+        }
+      }
+    }
     const origin = new URL(finalUrl).origin;
 
     const pass = html.match(/\/pass_md5\/[^'"\s<>]+/);
     if (!pass) {
-      console.error(`[AniToast] DoodStream: no pass_md5 link in the embed page (length ${html.length})`);
+      const gone = this.removedNotice(html);
+      if (gone) {
+        console.error(`[AniToast] DoodStream: the video is not available there ("${gone}")`);
+      } else {
+        const sample = html.replace(/<(style|svg)[\s\S]*?<\/\1>/gi, " ").replace(/\s+/g, " ").slice(0, 400);
+        console.error(`[AniToast] DoodStream: no pass_md5 link in the embed page (length ${html.length}, title "${this.pageTitle(html)}"): ${sample}`);
+      }
       return { videoSources: [], referer: `${origin}/` };
     }
 
@@ -663,11 +719,16 @@ class Provider {
     const unpacked = this.unpackPacked(html);
     const url = this.findMp4File(html + "\n" + unpacked);
     if (!url) {
-      const at = Math.max(0, html.search(/player\.src|\bsources\b|eval\(function\(p,a,c,k/));
-      console.error(
-        `[AniToast] Mp4Upload: no video file found (page length ${html.length}, packed scripts ${unpacked ? "yes" : "no"}): ` +
-          html.slice(at, at + 400).replace(/\s+/g, " ")
-      );
+      const gone = this.removedNotice(html);
+      if (gone) {
+        console.error(`[AniToast] Mp4Upload: the video is not available there ("${gone}")`);
+      } else {
+        const at = Math.max(0, html.search(/player\.src|\bsources\b|eval\(function\(p,a,c,k/));
+        console.error(
+          `[AniToast] Mp4Upload: no video file found (page length ${html.length}, packed scripts ${unpacked ? "yes" : "no"}): ` +
+            html.slice(at, at + 400).replace(/\s+/g, " ")
+        );
+      }
       return { videoSources: [], referer: "https://www.mp4upload.com/" };
     }
 
