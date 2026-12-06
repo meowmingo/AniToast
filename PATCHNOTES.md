@@ -38,10 +38,10 @@ Online streaming extension for Seanime, for animetoast.cc (German dub and sub).
 
 ## Version history
 
-### 1.0.3 · 6 Dec 2026 · current (code 1.2.8)
+### 1.0.2 · 6 Dec 2026 · current (code 1.2.8)
 - Cleaner, more consistent code. Nothing changes in what plays.
 - Byse lists each stream once.
-- Version numbering reset from 1.0.6 to 1.0.3.
+- Version numbering reset from 1.0.6 to 1.0.2.
 
 ### Builds of 6 Dec 2026 (1.0.1 – 1.0.6, code 1.2.3 – 1.2.7)
 - Newer-player shows work again, with numbered servers told apart by their
