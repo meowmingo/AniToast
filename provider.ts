@@ -4,19 +4,43 @@
 /*
  * AnimeToast (animetoast.cc) online streaming provider for Seanime.
  *
- * Based on Pal's AnimeToast provider (https://github.com/Pal-droid/Seanime-Providers),
- * MIT License, Copyright (c) 2025 Pal.
- *
- * AnimeToast currently serves two page layouts:
- *   - Server tabs ("Voe", "FMoon", "VidM", "Mp4Upload"): every tab lists the
- *     episodes as links ("?link=N", "Ep. 1"); the link's page holds the
- *     hoster's embed.
+ * AnimeToast serves two page layouts; this provider reads whichever a show has:
+ *   - Server tabs ("Voe", "FMoon", "VidM", "DoodStream", "Mp4Upload"): every
+ *     tab lists episode links ("?link=N" labelled "Ep. 1"); the link's page
+ *     holds the hoster's embed. Some shows group episodes in one link
+ *     ("Ep.1-12", "S2:E21-41") or put the embed on an in-between AnimeToast
+ *     page (".../16971-2/?link=0"), which lists the episodes in its own tabs.
  *   - The newer player (<div class="simple-iframe-player" data-title=...>):
  *     episodes and embeds come from admin-ajax.php ("get_episode_data") with a
- *     numeric server id taken from the player's server dropdown.
- * This provider reads whichever layout a show's page has.
+ *     server id from the player's dropdown. Most dropdowns only show "1".."4",
+ *     so the hoster behind an id is told by the link it returns.
  *
  * Servers: voe, byse (Filemoon's player), vidmoly, doodstream, mp4upload.
+ *
+ * Based on Pal's AnimeToast provider (https://github.com/Pal-droid/Seanime-Providers),
+ * whose search, newer-player, VOE, Vidmoly and Byse code this still uses:
+ *
+ *   MIT License
+ *
+ *   Copyright (c) 2025 Pal
+ *
+ *   Permission is hereby granted, free of charge, to any person obtaining a copy
+ *   of this software and associated documentation files (the "Software"), to deal
+ *   in the Software without restriction, including without limitation the rights
+ *   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ *   copies of the Software, and to permit persons to whom the Software is
+ *   furnished to do so, subject to the following conditions:
+ *
+ *   The above copyright notice and this permission notice shall be included in all
+ *   copies or substantial portions of the Software.
+ *
+ *   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ *   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ *   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ *   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ *   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ *   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ *   SOFTWARE.
  */
 
 /**
@@ -35,7 +59,7 @@ type Resolved = { videoSources: VideoSource[]; referer: string };
 
 class Provider {
   // Shown in the log lines, so a log tells which version Seanime actually ran.
-  version: string = "1.2.6";
+  version: string = "1.2.7";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
@@ -202,7 +226,7 @@ class Provider {
       throw new Error(`AniToast returned an insecure ${requestedServer} URL`);
     }
 
-    let result;
+    let result: Resolved;
     if (requestedServer === "voe") result = await this.resolveVoe(embedUrl, seriesUrl, episodeNumber);
     else if (requestedServer === "byse") result = { videoSources: await this.extractByseSources(embedUrl.toString()), referer: embedUrl.toString() };
     else if (requestedServer === "vidmoly") result = await this.resolveVidmoly(embedUrl, seriesUrl);
@@ -341,8 +365,9 @@ class Provider {
 
   // ============================================================ page reading
 
-  async fetchPage(url: string, referer: string): Promise<string> {
-    const response = await fetch(url, {
+  /** GET a page the way a browser would (HTML accept header, referer, 35 s timeout). */
+  getPage(url: string, referer: string): Promise<FetchResponse> {
+    return fetch(url, {
       headers: {
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         Referer: referer,
@@ -350,6 +375,11 @@ class Provider {
       },
       timeout: 35,
     });
+  }
+
+  /** An AniToast page's HTML; throws on an HTTP error. */
+  async fetchPage(url: string, referer: string): Promise<string> {
+    const response = await this.getPage(url, referer);
     console.log(`[AniToast] Page response: HTTP ${response.status} ${response.statusText || ""}`.trim());
     if (!response.ok) {
       throw new Error(`AniToast page request failed: ${response.status} ${response.statusText}`);
@@ -674,14 +704,7 @@ class Provider {
   // ===================================================================== VOE
 
   async resolveVoe(embedUrl: URL, seriesUrl: string, episodeNumber: number): Promise<Resolved> {
-    const voeResponse = await fetch(embedUrl.toString(), {
-      headers: {
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: seriesUrl,
-        "User-Agent": this.userAgent,
-      },
-      timeout: 35,
-    });
+    const voeResponse = await this.getPage(embedUrl.toString(), seriesUrl);
     console.log(`[AniToast] Voe embed response: HTTP ${voeResponse.status} ${voeResponse.statusText || ""}`.trim());
     if (!voeResponse.ok) {
       throw new Error(`Voe request failed: ${voeResponse.status} ${voeResponse.statusText}`);
@@ -700,14 +723,7 @@ class Provider {
       if (redirectUrl.protocol !== "https:") {
         throw new Error("Voe redirect used an unsupported URL scheme");
       }
-      const readerResponse = await fetch(redirectUrl.toString(), {
-        headers: {
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          Referer: embedUrl.toString(),
-          "User-Agent": this.userAgent,
-        },
-        timeout: 35,
-      });
+      const readerResponse = await this.getPage(redirectUrl.toString(), embedUrl.toString());
       console.log(`[AniToast] Voe reader response: HTTP ${readerResponse.status} ${readerResponse.statusText || ""}`.trim());
       if (!readerResponse.ok) {
         throw new Error(`Voe reader request failed: ${readerResponse.status} ${readerResponse.statusText}`);
@@ -772,14 +788,7 @@ class Provider {
   // ================================================================ VidMoly
 
   async resolveVidmoly(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
-    const vidmolyResponse = await fetch(embedUrl.toString(), {
-      headers: {
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: seriesUrl,
-        "User-Agent": this.userAgent,
-      },
-      timeout: 35,
-    });
+    const vidmolyResponse = await this.getPage(embedUrl.toString(), seriesUrl);
     console.log(`[AniToast] Vidmoly embed response: HTTP ${vidmolyResponse.status} ${vidmolyResponse.statusText || ""}`.trim());
     if (!vidmolyResponse.ok) {
       throw new Error(`Vidmoly request failed: ${vidmolyResponse.status} ${vidmolyResponse.statusText}`);
@@ -821,14 +830,7 @@ class Provider {
    */
   async resolveDoodStream(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
     const pageUrl = embedUrl.toString();
-    const response = await fetch(pageUrl, {
-      headers: {
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: seriesUrl,
-        "User-Agent": this.userAgent,
-      },
-      timeout: 35,
-    });
+    const response = await this.getPage(pageUrl, seriesUrl);
     console.log(`[AniToast] DoodStream embed response: HTTP ${response.status} ${response.statusText || ""}`.trim());
     if (!response.ok) {
       throw new Error(`DoodStream request failed: ${response.status} ${response.statusText}`);
@@ -842,14 +844,7 @@ class Provider {
       const next = this.pageRedirect(html, finalUrl);
       if (next) {
         console.log(`[AniToast] DoodStream: following redirect to ${new URL(next).origin}`);
-        const forwarded = await fetch(next, {
-          headers: {
-            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            Referer: finalUrl,
-            "User-Agent": this.userAgent,
-          },
-          timeout: 35,
-        });
+        const forwarded = await this.getPage(next, finalUrl);
         if (forwarded.ok) {
           html = await forwarded.text();
           finalUrl = forwarded.url || next;
@@ -896,14 +891,7 @@ class Provider {
   // ============================================================== Mp4Upload
 
   async resolveMp4Upload(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
-    const response = await fetch(embedUrl.toString(), {
-      headers: {
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: seriesUrl,
-        "User-Agent": this.userAgent,
-      },
-      timeout: 35,
-    });
+    const response = await this.getPage(embedUrl.toString(), seriesUrl);
     console.log(`[AniToast] Mp4Upload embed response: HTTP ${response.status} ${response.statusText || ""}`.trim());
     if (!response.ok) {
       throw new Error(`Mp4Upload request failed: ${response.status} ${response.statusText}`);

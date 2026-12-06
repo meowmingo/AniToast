@@ -1,9 +1,10 @@
 {
   "id": "AniToast",
   "name": "AniToast",
-  "description": "AniWorld is an online streaming provider for german sub/dubs.",
+  "description": "AniToast is an online streaming provider for German subs and dubs.",
+  "notes": "What's new in 1.0.5\n• Newer-player shows work again (Black Clover, Dorohedoro, …): their servers are only numbered 1–4, so Voe, Byse, Vidmoly and Mp4Upload are now told apart by their links.\n• Grouped episode links (\"Ep.1-12\", \"S2:E21-41\") now reach every episode: Bleach, One Piece, The Quintessential Quintuplets, My Hero Academia and more.\n• Episodes whose player sits on an in-between AnimeToast page play again (Blue Lock, Chainsaw Man, 86, Code Geass, …).\n• Movie pages labelled \"Movie 1\" now show their episode.\n• Deleted videos are named as such in the log; DoodStream's moves to new domains are followed.\n• Tidier code; the credit and MIT licence of Pal's original provider are included in full.",
   "manifestURI": "https://raw.githubusercontent.com/meowmingo/AniToast/main/manifest.json",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "author": "Meo",
   "type": "onlinestream-provider",
   "language": "typescript",
