@@ -1,9 +1,11 @@
 # AniToast patch notes
 
 Versions are the manifest version that Seanime shows. The log line
-`[AniToast] vX.Y.Z` names the provider code's own version.
+`[AniToast] vX.Y.Z` names the provider code's own version. The numbering was
+reset from 1.0.6 to 1.0.3 on 6 Dec 2026; Seanime offers an update whenever
+the version changes, so the reset needed nothing from users.
 
-## 1.0.6 (6 Dec 2026, code 1.2.8)
+## 1.0.3 (6 Dec 2026, code 1.2.8, renumbered from 1.0.6)
 - Code cleanup: shorter, more consistent code built around shared helpers.
   Nothing changes in what plays.
 - Byse lists each stream once.
