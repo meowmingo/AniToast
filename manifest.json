@@ -4,7 +4,7 @@
   "description": "AniToast is an online streaming provider for German subs and dubs.",
   "notes": "AniToast 1.0.2\n\nNew hosters\n• Added wherever feasible: Voe, Byse, Vidmoly, DoodStream and Mp4Upload.\n\nEpisodes\n• Many more shows load: newer-player shows (Black Clover, Dorohedoro), grouped episode lists (Bleach, One Piece), in-between pages (Blue Lock, Chainsaw Man) and movie pages.\n• Specials and recaps no longer replace real episodes.\n\nMatching\n• Clean titles for auto and manual matching, with dub entries first when dub is selected.\n\nFixes\n• Deleted videos are reported clearly in the log.",
   "manifestURI": "https://raw.githubusercontent.com/meowmingo/AniToast/main/manifest.json",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "Meo",
   "type": "onlinestream-provider",
   "language": "typescript",

@@ -39,7 +39,7 @@ type ServerSpec = { label: RegExp; embed: RegExp; host: RegExp; playerId: string
 
 class Provider {
   // Printed in the log, so a log shows which version Seanime actually ran.
-  version: string = "1.2.8";
+  version: string = "1.2.9";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
@@ -86,8 +86,42 @@ class Provider {
       found.push({ id: slug, title, url: this.showUrl(slug), subOrDub: dub ? "dub" : "sub" });
     }
     this.log(`search "${options.query}": ${found.length} result(s)`);
-    if (!options.dub) return found;
-    return found.filter(r => r.subOrDub === "dub").concat(found.filter(r => r.subOrDub !== "dub"));
+
+    // Automatic match: keep only shows whose name fits one of the media's
+    // titles, so a missing show doesn't turn into a similar-sounding one
+    // ("Shin Chan" must not become "Jashin-chan Dropkick").
+    const media: any = (options as any).media;
+    let kept = found;
+    if (media && media.id) {
+      const titles = [options.query, media.romajiTitle, media.englishTitle].concat(media.synonyms || []).filter(Boolean);
+      kept = found.filter(r => titles.some((t: string) => this.nameFits(r.title, t)));
+      if (kept.length < found.length) this.log(`search: ${found.length - kept.length} result(s) left out, their names don't fit`);
+    }
+    if (!options.dub) return kept;
+    return kept.filter(r => r.subOrDub === "dub").concat(kept.filter(r => r.subOrDub !== "dub"));
+  }
+
+  /** Whether a show name fits a title: most words shared, or all of its words in it. */
+  nameFits(name: string, title: string): boolean {
+    const own = this.words(name);
+    const other = this.words(title);
+    if (own.length === 0 || other.length === 0) return false;
+    const shared = own.filter(w => other.indexOf(w) !== -1).length;
+    return (2 * shared) / (own.length + other.length) >= 0.5 || shared === own.length;
+  }
+
+  /** Meaningful lower-case words of a title, filler words left out. */
+  words(text: string): string[] {
+    const stop = ["the", "a", "an", "of", "and", "to", "in", "on", "no", "wo", "ni", "wa", "ga", "ger", "sub", "dub", "tv", "season", "staffel"];
+    let s = String(text || "").toLowerCase();
+    try {
+      s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    } catch (e) {
+      // no String.normalize
+    }
+    const out: string[] = [];
+    for (const w of s.replace(/['’`]/g, "").split(/[^a-z0-9]+/)) if (w && stop.indexOf(w) === -1 && out.indexOf(w) === -1) out.push(w);
+    return out;
   }
 
   // ================================================================ episodes
