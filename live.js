@@ -1,0 +1,675 @@
+
+class Provider {
+  version         = "1.2.8";
+  base         = "https://www.animetoast.cc";
+  userAgent         =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  servers                                 = {
+    voe: { label: /\bvoe\b/i, embed: /voe|\/e\/[a-z0-9]+/i, host: /voe/i, playerId: "1" },
+    byse: { label: /byse|fmoon|filemoon/i, embed: /byse|filemoon|\/[a-z]\/[a-z0-9]+/i, host: /byse|filemoon/i, playerId: "2" },
+    vidmoly: { label: /vidm/i, embed: /vidmoly/i, host: /vidmoly/i, playerId: "3" },
+    doodstream: { label: /dood/i, embed: /dood|d0o0d|d000d|ds2play|playmogo/i, host: /dood|d0o0d|d000d|ds2play|playmogo/i, playerId: "" },
+    mp4upload: { label: /mp4/i, embed: /mp4upload/i, host: /mp4upload/i, playerId: "4" },
+  };
+  playerLinks                         = {};
+  getSettings()           {
+    return { episodeServers: Object.keys(this.servers), supportsDub: true };
+  }
+  log(message        )       {
+    console.log("[AniToast] " + message);
+  }
+  warn(message        )       {
+    console.error("[AniToast] " + message);
+  }
+  async search(options               )                          {
+    const html = await this.fetchPage(this.base + "/?s=" + encodeURIComponent(options.query), this.base + "/");
+    const found                 = [];
+    for (const m of this.matches(/<h3\b[^>]*>\s*<a\b([^>]*)>([\s\S]*?)<\/a>/gi, html)) {
+      const page = this.siteUrl(this.attribute(m[1], "href"));
+      const slug = page ? this.slug(page.pathname) : "";
+      if (!slug || slug.indexOf("/") !== -1 || found.some(r => r.id === slug)) continue;
+      const name = this.plainText(m[2]);
+      const dub = /\bdub\b/i.test(name) || /-dub(?:-|$)/i.test(slug);
+      const title = name.replace(/\s*\bGer\s*(?:Sub|Dub)\b.*$/i, "").trim() || name;
+      found.push({ id: slug, title, url: this.showUrl(slug), subOrDub: dub ? "dub" : "sub" });
+    }
+    this.log(`search "${options.query}": ${found.length} result(s)`);
+    if (!options.dub) return found;
+    return found.filter(r => r.subOrDub === "dub").concat(found.filter(r => r.subOrDub !== "dub"));
+  }
+  async findEpisodes(id        )                            {
+    const showUrl = this.showUrl(id);
+    this.log(`v${this.version}: episode list for ${showUrl}`);
+    try {
+      const html = await this.fetchPage(showUrl, this.base + "/");
+      const tabs = this.parseTabs(html);
+      if (tabs.length > 0) {
+        this.log("server tabs: " + tabs.map(t => `${t.name} (${t.links.length})`).join(", "));
+        const numbers           = [];
+        for (const tab of tabs) {
+          for (const link of tab.links) {
+            for (let n = link.from; n <= link.to; n++) if (numbers.indexOf(n) === -1) numbers.push(n);
+          }
+        }
+        if (numbers.length === 0) throw new Error("the server tabs list no episodes");
+        return numbers.sort((a, b) => a - b).map(n => ({ id: `${id}-${n}`, number: n, title: `Episode ${n}`, url: showUrl }));
+      }
+      const player = this.readPlayer(html, showUrl);
+      const answer = await this.askPlayer(player, showUrl, player.servers.length > 0 ? player.servers[0].id : "1", 0);
+      const list        = answer && answer.success === true && answer.data && Array.isArray(answer.data.episodes) ? answer.data.episodes : [];
+      const episodes                   = [];
+      for (const item of list) {
+        const n = Number(item && item.number);
+        if (!(n >= 1) || n % 1 !== 0 || episodes.some(e => e.number === n)) continue;
+        const named = item && typeof item.title === "string" ? this.unescapeHtml(item.title).trim() : "";
+        episodes.push({ id: `${id}-${n}`, number: n, title: named || `Episode ${n}`, url: showUrl });
+      }
+      if (episodes.length === 0) throw new Error(`the player lists no episodes (${this.playerMessage(answer)})`);
+      this.log(`player: ${episodes.length} episodes`);
+      return episodes;
+    } catch (error     ) {
+      const reason = error && error.message ? error.message : String(error);
+      this.warn(`episode list failed for ${id}: ${reason}`);
+      throw new Error("AniToast could not list the episodes: " + reason);
+    }
+  }
+  async findEpisodeServer(episode                , server        )                         {
+    const name = (server ? String(server) : "voe").toLowerCase().trim();
+    this.log(`v${this.version}: episode ${episode && episode.number} on "${name}"`);
+    const spec = this.servers[name];
+    if (!spec) throw new Error(`"${server}" is not supported by AniToast`);
+    const number = Number(episode && episode.number);
+    if (!(number >= 1) || number % 1 !== 0) throw new Error("Invalid episode number");
+    const showUrl = this.episodeShowUrl(episode);
+    const html = await this.fetchPage(showUrl, this.base + "/");
+    const tabs = this.parseTabs(html);
+    const embed = tabs.length > 0
+      ? await this.embedFromTabs(tabs, name, number, showUrl)
+      : await this.embedFromPlayer(html, name, number, showUrl);
+    this.log(`${name} embed: ${embed.origin}${embed.pathname}`);
+    if (embed.protocol !== "https:") throw new Error(`AniToast gave an insecure ${name} link`);
+    let stream        ;
+    if (name === "voe") stream = await this.resolveVoe(embed, showUrl);
+    else if (name === "byse") stream = await this.resolveByse(embed);
+    else if (name === "vidmoly") stream = await this.resolveVidmoly(embed, showUrl);
+    else if (name === "doodstream") stream = await this.resolveDoodStream(embed, showUrl);
+    else stream = await this.resolveMp4Upload(embed, showUrl);
+    const kinds = stream.videoSources.map(s => s.type).join(", ");
+    this.log(`${name}: ${stream.videoSources.length} source(s)${kinds ? " " + kinds : ""}`);
+    if (stream.videoSources.length === 0) throw new Error(`No playable ${name} video for episode ${number}`);
+    return { server: name, headers: { Referer: stream.referer, "User-Agent": this.userAgent }, videoSources: stream.videoSources };
+  }
+  async embedFromTabs(tabs             , name        , number        , showUrl        )               {
+    const tab = tabs.find(t => this.servers[name].label.test(t.name));
+    if (!tab) throw new Error(`${name} is not offered for this anime (servers: ${tabs.map(t => t.name).join(", ")})`);
+    const link =
+      tab.links.find(l => l.from === number && l.to === number) ||
+      tab.links.find(l => l.from <= number && number <= l.to);
+    if (!link) throw new Error(`Episode ${number} is not available on ${tab.name}`);
+    let pageUrl = new URL(link.href, showUrl).toString();
+    this.log(`tab "${tab.name}", episode ${number}: ${pageUrl}`);
+    let html = await this.fetchPage(pageUrl, showUrl);
+    let group = link.to > link.from;
+    for (let hop = 0; hop < 2; hop++) {
+      const next = this.innerPlayerPage(html, pageUrl);
+      if (!next) break;
+      this.log(`player is on another AnimeToast page: ${next}`);
+      html = await this.fetchPage(next, pageUrl);
+      pageUrl = next;
+      if (group) {
+        const picked = await this.episodeInGroup(html, pageUrl, link.from, number, name);
+        html = picked.html;
+        pageUrl = picked.url;
+        group = false;
+        break;
+      }
+    }
+    if (group && number !== link.from && link.to - link.from > 1) {
+      throw new Error(`Episode ${number} is only in a combined file on ${tab.name}`);
+    }
+    const embed = this.findEmbed(html, name);
+    if (embed) return new URL(embed, pageUrl);
+    if (html.indexOf("simple-iframe-player") !== -1) return this.embedFromPlayer(html, name, number, pageUrl);
+    this.warn(`no embed on ${pageUrl}; player area: ${this.playerArea(html).slice(0, 400).replace(/\s+/g, " ") || "missing"}`);
+    throw new Error(`No ${name} embed found for episode ${number}`);
+  }
+  async embedFromPlayer(html        , name        , number        , pageUrl        )               {
+    const player = this.readPlayer(html, pageUrl);
+    const spec = this.servers[name];
+    const missing = () =>
+      new Error(`${name} is not offered for this anime (servers: ${player.servers.map(s => s.label).join(", ") || "unknown"})`);
+    const named = player.servers.filter(s => !/^\d+$/.test(s.label));
+    const listed = named.find(s => spec.label.test(s.label));
+    let ids          ;
+    if (listed) {
+      ids = [listed.id];
+    } else if (named.length > 0) {
+      throw missing();
+    } else {
+      const all = player.servers.length > 0 ? player.servers.map(s => s.id) : ["1", "2", "3", "4"];
+      ids = spec.playerId && all.indexOf(spec.playerId) !== -1 ? [spec.playerId].concat(all.filter(id => id !== spec.playerId)) : all;
+    }
+    for (const id of ids) {
+      const url = await this.playerLink(player, pageUrl, id, number);
+      if (!url) continue;
+      if (listed || spec.host.test(url.hostname)) {
+        this.log(`server ${id} is ${name} (${url.hostname})`);
+        return url;
+      }
+      this.log(`server ${id} is ${url.hostname}, not ${name}`);
+    }
+    if (listed) throw new Error(`AniToast has no ${name} link for episode ${number}`);
+    throw missing();
+  }
+  async playerLink(player        , pageUrl        , id        , number        )                      {
+    const key = [pageUrl, id, number].join("|");
+    if (this.playerLinks[key]) return this.playerLinks[key];
+    if (Object.keys(this.playerLinks).length > 200) this.playerLinks = {};
+    const answer = await this.askPlayer(player, pageUrl, id, number);
+    const link = answer && answer.success === true && answer.data ? String(answer.data.url || "") : "";
+    if (!link) {
+      this.log(`server ${id} has no link for episode ${number} (${this.playerMessage(answer)})`);
+      return null;
+    }
+    this.playerLinks[key] = new URL(link, this.base);
+    return this.playerLinks[key];
+  }
+  parseTabs(html        )              {
+    const names                              = {};
+    for (const m of this.matches(/<a\b([^>]*)>([^<]*)<\/a>/gi, html)) {
+      const href = this.attribute(m[1], "href");
+      const cut = href.indexOf("#multi_link_tab");
+      if (cut !== -1 && this.attribute(m[1], "data-toggle") === "tab") names[href.slice(cut + 15)] = this.unescapeHtml(m[2]).trim();
+    }
+    const raw                                                                    = [];
+    const marker = 'id="multi_link_tab';
+    for (let at = html.indexOf(marker); at !== -1; at = html.indexOf(marker, at + marker.length)) {
+      const index = html.slice(at + marker.length, html.indexOf('"', at + marker.length));
+      const open = html.indexOf(">", at);
+      const close = html.indexOf("</div>", open);
+      if (!/^\d+$/.test(index) || open === -1 || close === -1) continue;
+      const links                                         = [];
+      for (const a of this.matches(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, html.slice(open + 1, close))) {
+        const href = this.attribute(a[1], "href");
+        if (!/\?link=\d+/.test(href)) continue;
+        const label = this.parseEpisodeLabel(this.plainText(a[2]));
+        if (label) links.push({ from: label.from, to: label.to, special: label.special, href });
+      }
+      raw.push({ name: names[index] || "Tab " + index, links });
+    }
+    const numbered = raw.some(t => t.links.some(l => !l.special));
+    const tabs              = [];
+    for (const t of raw) {
+      const links = t.links.filter(l => !numbered || !l.special).map(l => ({ from: l.from, to: l.to, href: l.href }));
+      if (links.length > 0) tabs.push({ name: t.name, links });
+    }
+    return tabs;
+  }
+  parseEpisodeLabel(label        )                                                        {
+    const text = label.replace(/\s+/g, " ").trim();
+    if (/^(?:OVA|OAD|Sp\b|Sp\.|Special|Movie|Film)/i.test(text) && !/\/\s*Ep\.?\s*\d/i.test(text)) {
+      const last = text.match(/(\d+)\s*$/);
+      const n = last ? parseInt(last[1], 10) : 1;
+      return { from: n, to: n, special: true };
+    }
+    if (/^Ep\.?\s*\d+\.\d/i.test(text)) return null;
+    const group = text.match(/^(?:S\d+\s*:\s*)?(?:Ep?\.?\s*)?0*(\d+)\s*-\s*(?:Ep?\.?\s*)?0*(\d+)/i);
+    if (group) {
+      const from = parseInt(group[1], 10);
+      const to = parseInt(group[2], 10);
+      return { from, to: to >= from && to - from <= 2000 ? to : from, special: false };
+    }
+    const pair = text.match(/^Ep\.?\s*0*(\d+)\s*\/\s*Ep\.?\s*0*(\d+)/i);
+    if (pair && +pair[2] === +pair[1] + 1) return { from: +pair[1], to: +pair[2], special: false };
+    const single = text.match(/^(?:S\d+\s*:\s*)?E\s*0*(\d+)\b/i) || text.match(/Ep\.?\s*0*(\d+)/i);
+    return single ? { from: parseInt(single[1], 10), to: parseInt(single[1], 10), special: false } : null;
+  }
+  async episodeInGroup(html        , pageUrl        , groupFrom        , number        , name        )                                         {
+    const linkNumber = (href        ) => {
+      const m = href.match(/[?&]link=(\d+)/);
+      return m ? Number(m[1]) : -1;
+    };
+    const opened = linkNumber(pageUrl);
+    const tabs = this.parseTabs(html);
+    let openedLabel = -1;
+    let openedTab                       ;
+    for (const tab of tabs) {
+      for (const link of tab.links) {
+        if (link.from === link.to && linkNumber(link.href) === opened) {
+          openedLabel = link.from;
+          openedTab = tab;
+        }
+      }
+    }
+    if (!openedTab) {
+      if (number === groupFrom) return { html, url: pageUrl };
+      throw new Error(`Could not read the episode list for episode ${number} on ${pageUrl}`);
+    }
+    const label = number - groupFrom + openedLabel;
+    const tab = tabs.find(t => this.servers[name].label.test(t.name)) || openedTab;
+    const link = tab.links.find(l => l.from === label && l.to === label);
+    if (!link) throw new Error(`Episode ${number} is not available on ${tab.name}`);
+    const url = new URL(link.href, pageUrl).toString();
+    this.log(`episode ${number} is "${tab.name}" Ep. ${label} there: ${url}`);
+    if (linkNumber(url) === opened) return { html, url: pageUrl };
+    return { html: await this.fetchPage(url, pageUrl), url };
+  }
+  findEmbed(html        , name        )         {
+    const candidates           = [];
+    const collect = (text        , tag        , attributes          ) => {
+      for (const m of this.matches(tag, text)) {
+        let src = "";
+        for (const attribute of attributes) src = src || this.attribute(m[1], attribute).trim();
+        if (src.indexOf("//") === 0) src = "https:" + src;
+        if (!/^https?:\/\//i.test(src) || /animetoast\./i.test(src) || /\.(?:png|jpe?g|gif|webp)(?:$|\?)/i.test(src)) continue;
+        if (candidates.indexOf(src) === -1) candidates.push(src);
+      }
+    };
+    const area = this.playerArea(html);
+    if (area) {
+      collect(area, /<iframe\b([^>]*)>/gi, ["data-src", "src"]);
+      collect(area, /<a\b([^>]*)>/gi, ["href"]);
+    }
+    if (candidates.length === 0 && !this.innerPlayerPage(html, this.base)) collect(html, /<iframe\b([^>]*)>/gi, ["data-src", "src"]);
+    const pick = candidates.find(src => this.servers[name].embed.test(src)) || candidates[0] || "";
+    return pick ? this.embedForm(pick, name) : "";
+  }
+  playerArea(html        )         {
+    const at = html.indexOf('id="player-embed"');
+    if (at < 0) return "";
+    const open = html.indexOf(">", at);
+    const close = html.indexOf("</div>", open);
+    return open === -1 ? "" : close === -1 ? html.slice(open + 1, open + 3000) : html.slice(open + 1, close);
+  }
+  innerPlayerPage(html        , pageUrl        )         {
+    for (const m of this.matches(/<(?:a|iframe)\b([^>]*)>/gi, this.playerArea(html))) {
+      const target = this.attribute(m[1], "href") || this.attribute(m[1], "data-src") || this.attribute(m[1], "src");
+      const url = this.siteUrl(target, pageUrl);
+      if (!url || !/[?&]link=\d+/.test(url.search)) continue;
+      url.protocol = "https:";
+      if (url.toString() !== pageUrl) return url.toString();
+    }
+    return "";
+  }
+  embedForm(link        , name        )         {
+    let url     ;
+    try {
+      url = new URL(link);
+    } catch (_error) {
+      return link;
+    }
+    if (name === "voe" && /^\/[a-z0-9]+\/?$/i.test(url.pathname) && url.pathname.indexOf("/e/") !== 0) {
+      url.pathname = "/e/" + url.pathname.split("/")[1];
+    } else if (name === "doodstream" && url.pathname.indexOf("/d/") === 0) {
+      url.pathname = "/e/" + url.pathname.slice(3);
+    } else {
+      return link;
+    }
+    return url.toString();
+  }
+  readPlayer(html        , pageUrl        )         {
+    let loader      = {};
+    const assigned = html.search(/iframe_loader\s*=\s*\{/);
+    if (assigned !== -1) {
+      const start = html.indexOf("{", assigned);
+      try {
+        loader = JSON.parse(html.slice(start, html.indexOf("}", start) + 1)) || {};
+      } catch (_error) {
+        loader = {};
+      }
+    }
+    const tag = (html.match(/<div\b[^>]*simple-iframe-player[^>]*>/i) || [""])[0];
+    const title = this.attribute(tag, "data-title").trim();
+    const nonce = String(loader.nonce || "").trim();
+    const servers                                  = [];
+    const list = (html.match(/<select\b[^>]*server-select[^>]*>([\s\S]*?)<\/select>/i) || ["", ""])[1];
+    for (const m of this.matches(/<option\b([^>]*)>([\s\S]*?)<\/option>/gi, list)) {
+      const id = this.attribute(m[1], "value").trim();
+      if (id) servers.push({ id, label: this.plainText(m[2]) });
+    }
+    this.log("player " + JSON.stringify({ title, nonce: nonce !== "", servers: servers.map(s => s.id + "=" + s.label) }));
+    if (title === "" || nonce === "") throw new Error("AniToast page has neither server tabs nor the episode player");
+    const endpoint = this.siteUrl(String(loader.ajax_url || "/wp-admin/admin-ajax.php"), pageUrl);
+    if (!endpoint) throw new Error("AniToast's player endpoint is on another site");
+    return { title, nonce, endpoint: endpoint.toString(), servers };
+  }
+  async askPlayer(player        , referer        , server        , episode        )               {
+    const form = [["action", "get_episode_data"], ["title", player.title], ["server", server], ["nonce", player.nonce]];
+    if (episode > 0) form.push(["episode", String(episode)]);
+    const response = await this.request(player.endpoint, {
+      Accept: "application/json, *
+  playerMessage(answer     )         {
+    if (answer && answer.data && answer.data.message) return answer.data.message;
+    return answer && answer.message ? answer.message : "no details";
+  }
+  request(url        , headers                            , body         )                         {
+    const all                             = { "User-Agent": this.userAgent };
+    for (const key of Object.keys(headers)) all[key] = headers[key];
+    return body === undefined
+      ? fetch(url, { headers: all, timeout: 35 })
+      : fetch(url, { method: "POST", headers: all, body, timeout: 35 });
+  }
+  getPage(url        , referer        )                         {
+    return this.request(url, { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*
+  async fetchPage(url        , referer        )                  {
+    const response = await this.getPage(url, referer);
+    this.log(`page ${url}: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`AniToast page request failed: HTTP ${response.status}`);
+    return response.text();
+  }
+  matches(re        , text        )                    {
+    const all                    = [];
+    re.lastIndex = 0;
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+      all.push(m);
+      if (m[0] === "") re.lastIndex++;
+    }
+    return all;
+  }
+  siteUrl(link        , from         )             {
+    try {
+      const url = new URL(link, from || this.base);
+      return /(^|\.)animetoast\.[a-z]+$/i.test(url.hostname) ? url : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+  slug(path        )         {
+    return String(path).split("/").filter(part => part !== "").join("/");
+  }
+  showUrl(id        )         {
+    return this.base + "/" + this.slug(id) + "/";
+  }
+  episodeShowUrl(episode                )         {
+    if (episode && episode.url) {
+      const url = this.siteUrl(episode.url);
+      if (!url) throw new Error("The episode's page is not on AniToast");
+      return this.showUrl(url.pathname);
+    }
+    const id = String((episode && episode.id) || "");
+    const cut = id.lastIndexOf("-");
+    if (cut <= 0 || !/^\d+$/.test(id.slice(cut + 1))) throw new Error("Could not tell the AniToast show from the episode");
+    return this.showUrl(id.slice(0, cut));
+  }
+  attribute(tag        , name        )         {
+    const found = new RegExp("(?:^|[\\s<\"'])" + name + "\\s*=\\s*", "i").exec(tag);
+    if (!found) return "";
+    const rest = tag.slice(found.index + found[0].length);
+    const quote = rest.charAt(0);
+    const value = quote === '"' || quote === "'" ? rest.slice(1, rest.indexOf(quote, 1)) : rest.split(/[\s>]/)[0];
+    return this.unescapeHtml(value);
+  }
+  plainText(html        )         {
+    return this.unescapeHtml(html.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+  }
+  pageTitle(html        )         {
+    const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    return m ? this.plainText(m[1]) : "";
+  }
+  removedNotice(html        )         {
+    const heading = (html.match(/<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/i) || ["", ""])[1];
+    for (const text of [this.pageTitle(html), this.plainText(heading)]) {
+      if (/\b(?:video|file)\b[^.]{0,40}\b(?:removed|deleted|not found|no longer available|unavailable|expired)\b|\bnot found\b/i.test(text)) return text;
+    }
+    return "";
+  }
+  pageRedirect(html        , base        )         {
+    const meta = html.match(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*?url=['"]?([^"'>\s;]+)/i);
+    const script = html.match(/location(?:\.href)?\s*=\s*["']([^"']+)["']|location\.(?:replace|assign)\(\s*["']([^"']+)["']/i);
+    const target = meta ? meta[1] : script ? script[1] || script[2] : "";
+    if (!target) return "";
+    try {
+      const url = new URL(this.unescapeHtml(target), base);
+      return url.protocol === "https:" && url.toString() !== base ? url.toString() : "";
+    } catch (_error) {
+      return "";
+    }
+  }
+  unescapeHtml(text        )         {
+    const named                             = {
+      amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ", hellip: "…", ndash: "–", mdash: "—", rsquo: "’", lsquo: "‘",
+    };
+    return String(text == null ? "" : text).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole        , code        ) => {
+      if (code.charAt(0) === "#") {
+        const n = /^#x/i.test(code) ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+        return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : whole;
+      }
+      const value = named[code.toLowerCase()];
+      return value !== undefined ? value : whole;
+    });
+  }
+  source(url        , type                 , quality         = "auto")              {
+    return { url, type, quality, subtitles: [] };
+  }
+  typeOf(url        )                  {
+    const path = url.split("?")[0].split("#")[0].toLowerCase();
+    if (path.slice(-5) === ".m3u8") return "m3u8";
+    return path.slice(-4) === ".mp4" ? "mp4" : "unknown";
+  }
+  base64Hex(text        )         {
+    let value = String(text).split("-").join("+").split("_").join("/").replace(/\s+/g, "");
+    while (value.length % 4 !== 0) value += "=";
+    const bytes = CryptoJS.enc.Base64.parse(value);
+    return CryptoJS.enc.Hex.stringify(bytes);
+  }
+  hexText(hex        , utf8         )         {
+    const bytes = CryptoJS.enc.Hex.parse(hex);
+    return utf8 ? CryptoJS.enc.Utf8.stringify(bytes) : CryptoJS.enc.Latin1.stringify(bytes);
+  }
+  async resolveVoe(embed     , referer        )                  {
+    let response = await this.getPage(embed.toString(), referer);
+    this.log(`voe page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Voe request failed: HTTP ${response.status}`);
+    let html = await response.text();
+    let pageUrl = response.url || embed.toString();
+    if (!this.voeData(html)) {
+      const next = this.pageRedirect(html, pageUrl);
+      if (!next) throw new Error("Voe page has neither stream data nor a forward link");
+      this.log(`voe forwards to ${new URL(next).origin}`);
+      response = await this.getPage(next, embed.toString());
+      if (!response.ok) throw new Error(`Voe player request failed: HTTP ${response.status}`);
+      html = await response.text();
+      pageUrl = response.url || next;
+    }
+    const data = this.voeData(html);
+    if (!data) throw new Error("Voe page has no stream data");
+    const info = JSON.parse(this.decodeVoe(data)) || {};
+    const hls = typeof info.source === "string" ? info.source : "";
+    const file = typeof info.direct_access_url === "string" ? info.direct_access_url : "";
+    const videoSources = hls ? [this.source(hls, "m3u8")] : file ? [this.source(file, "mp4")] : [];
+    return { videoSources, referer: pageUrl };
+  }
+  voeData(html        )         {
+    const marker = html.search(/type=["']application\/json["']/i);
+    if (marker === -1) return "";
+    const open = html.indexOf(">", marker);
+    const close = html.indexOf("</script>", open);
+    if (open === -1 || close === -1) return "";
+    try {
+      const value = JSON.parse(html.slice(open + 1, close).trim());
+      const text = Array.isArray(value) ? value[0] : value;
+      return typeof text === "string" ? text : "";
+    } catch (_error) {
+      return "";
+    }
+  }
+  decodeVoe(data        )         {
+    const plain = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    const turned = "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm";
+    let rotated = "";
+    for (const ch of data) {
+      const at = plain.indexOf(ch);
+      rotated += at === -1 ? ch : turned[at];
+    }
+    for (const filler of "@$ ^^ ~@ %? *~ !! #&".split(" ")) rotated = rotated.split(filler).join("");
+    const once = this.hexText(this.base64Hex(rotated), false);
+    const back           = [];
+    for (let i = 0; i < once.length; i++) back.push(String.fromCharCode(once.charCodeAt(i) - 3));
+    return this.hexText(this.base64Hex(back.reverse().join("")), true);
+  }
+  async resolveVidmoly(embed     , referer        )                  {
+    const response = await this.getPage(embed.toString(), referer);
+    this.log(`vidmoly page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Vidmoly request failed: HTTP ${response.status}`);
+    const html = await response.text();
+    const start = html.search(/sources\s*:\s*\[/i);
+    if (start === -1) throw new Error("Vidmoly page has no player sources");
+    const setup = html.slice(start, html.indexOf("]", start) + 1);
+    const videoSources                = [];
+    for (const m of this.matches(/\bfile\s*:\s*["']([^"']+)["']/g, setup)) {
+      const url = this.unescapeHtml(m[1].split("\\/").join("/"));
+      if (url.indexOf("http") !== 0) continue;
+      videoSources.push(this.source(url, this.typeOf(url), videoSources.length === 0 ? "auto" : "auto " + (videoSources.length + 1)));
+    }
+    if (videoSources.length === 0) throw new Error("Vidmoly's player sources have no file");
+    return { videoSources, referer: response.url || embed.toString() };
+  }
+  async resolveByse(embed     )                  {
+    const path = embed.pathname.split("/");
+    const id = path.length >= 3 && path[1].length === 1 && /^[A-Za-z0-9]+$/.test(path[2]) ? path[2] : "";
+    if (!id) throw new Error("Byse link has no video id");
+    const response = await this.request(`${embed.origin}/api/videos/${id}`, {});
+    this.log(`byse api: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Byse request failed: HTTP ${response.status}`);
+    const answer = await response.json();
+    const decrypted = answer && answer.playback ? this.decryptByse(answer.playback) : "";
+    if (!decrypted) throw new Error("Byse's playback data could not be decrypted");
+    const found        = JSON.parse(decrypted).sources || [];
+    const videoSources = found
+      .filter(entry => entry && typeof entry.url === "string")
+      .map((entry, i) => {
+        const hls = /mpegurl/i.test(String(entry.mime_type || "")) || this.typeOf(entry.url) === "m3u8";
+        const quality = entry.label ? String(entry.label) : entry.height ? entry.height + "p" : "auto " + (i + 1);
+        return this.source(entry.url, hls ? "m3u8" : "mp4", quality);
+      });
+    return { videoSources, referer: embed.toString() };
+  }
+  decryptByse(playback     )         {
+    const parts           = Array.isArray(playback.key_parts) ? playback.key_parts : [];
+    if (parts.length === 0 || typeof playback.iv !== "string" || typeof playback.payload !== "string") return "";
+    const v = Number(playback.version);
+    const pair = v % 1 === 0 && v >= 1 && v <= 20 && v <= parts.length && 31 - v <= parts.length;
+    const key = (pair ? [parts[v - 1], parts[30 - v]] : parts).map(p => this.base64Hex(p)).join("");
+    const iv = this.base64Hex(playback.iv);
+    const sealed = this.base64Hex(playback.payload);
+    if (iv.length !== 24 || sealed.length <= 32) return "";
+    const cipher = sealed.slice(0, -32);
+    const out           = [];
+    for (let at = 0, counter = 2; at < cipher.length; at += 32, counter++) {
+      const chunk = cipher.slice(at, at + 32);
+      out.push(this.xorHex(chunk, this.aesBlock(key, iv + ("00000000" + counter.toString(16)).slice(-8))));
+    }
+    return this.hexText(out.join(""), true);
+  }
+  aesBlock(keyHex        , blockHex        )         {
+    const padding = "10".repeat(16);
+    const encrypted = CryptoJS.AES.encrypt("", CryptoJS.enc.Hex.parse(keyHex), { iv: CryptoJS.enc.Hex.parse(this.xorHex(blockHex, padding)) });
+    return encrypted.toString(CryptoJS.enc.Hex).slice(0, 32);
+  }
+  xorHex(a        , b        )         {
+    const bytes           = [];
+    for (let i = 0; i + 1 < a.length; i += 2) {
+      const x = parseInt(a.substr(i, 2), 16) ^ parseInt(b.substr(i, 2), 16);
+      bytes.push((x < 16 ? "0" : "") + x.toString(16));
+    }
+    return bytes.join("");
+  }
+  async resolveDoodStream(embed     , referer        )                  {
+    const response = await this.getPage(embed.toString(), referer);
+    this.log(`doodstream page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`DoodStream request failed: HTTP ${response.status}`);
+    let html = await response.text();
+    let pageUrl = response.url || embed.toString();
+    if (html.indexOf("/pass_md5/") === -1) {
+      const next = this.pageRedirect(html, pageUrl);
+      if (next) {
+        this.log(`doodstream forwards to ${new URL(next).origin}`);
+        const forwarded = await this.getPage(next, pageUrl);
+        if (forwarded.ok) {
+          html = await forwarded.text();
+          pageUrl = forwarded.url || next;
+        }
+      }
+    }
+    const origin = new URL(pageUrl).origin;
+    const failed = { videoSources: [], referer: origin + "/" };
+    const pass = html.match(/\/pass_md5\/[^'"\s<>]+/);
+    if (!pass) {
+      const gone = this.removedNotice(html);
+      if (gone) this.warn(`doodstream: the video is not available there ("${gone}")`);
+      else this.warn(`doodstream: no pass_md5 link (length ${html.length}, title "${this.pageTitle(html)}"): ${html.replace(/<(style|svg)[\s\S]*?<\/\1>/gi, " ").replace(/\s+/g, " ").slice(0, 400)}`);
+      return failed;
+    }
+    const passResponse = await this.request(origin + pass[0], { Referer: pageUrl });
+    const base = String(await passResponse.text()).trim();
+    if (!/^https?:\/\//i.test(base)) {
+      this.warn(`doodstream: pass_md5 gave no URL (HTTP ${passResponse.status}): ${base.slice(0, 80)}`);
+      return failed;
+    }
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let random = "";
+    for (let i = 0; i < 10; i++) random += letters.charAt(Math.floor(Math.random() * letters.length));
+    const url = `${base}${random}?token=${pass[0].split("/").pop() || ""}&expiry=${Date.now()}`;
+    this.log(`doodstream file on ${new URL(url).origin}`);
+    return { videoSources: [this.source(url, "mp4")], referer: failed.referer };
+  }
+  async resolveMp4Upload(embed     , referer        )                  {
+    const response = await this.getPage(embed.toString(), referer);
+    this.log(`mp4upload page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Mp4Upload request failed: HTTP ${response.status}`);
+    const html = await response.text();
+    const unpacked = this.unpackPacked(html);
+    const url = this.findMp4File(html + "\n" + unpacked);
+    const site = "https://www.mp4upload.com/";
+    if (!url) {
+      const gone = this.removedNotice(html);
+      if (gone) {
+        this.warn(`mp4upload: the video is not available there ("${gone}")`);
+      } else {
+        const at = Math.max(0, html.search(/player\.src|\bsources\b|eval\(function\(p,a,c,k/));
+        this.warn(`mp4upload: no video file (page length ${html.length}, packed ${unpacked ? "yes" : "no"}): ${html.slice(at, at + 400).replace(/\s+/g, " ")}`);
+      }
+      return { videoSources: [], referer: site };
+    }
+    this.log("mp4upload file: " + url.split("?")[0]);
+    return { videoSources: [this.source(url, "mp4")], referer: site };
+  }
+  findMp4File(text        )         {
+    const found           = [];
+    for (const m of this.matches(/https?:(?:\\?\/){2}[^"'\s<>()]+?\.mp4(?=[?#"'\s<>\\,);]|$)(?:\?[^"'\s<>\\)]*)?/gi, text)) {
+      const url = this.unescapeHtml(m[0].split("\\/").join("/"));
+      if (found.indexOf(url) === -1) found.push(url);
+    }
+    const score = (url        ) =>
+      (/\/d\//.test(url) ? 2 : 0) + (/^https?:\/\/[^/]+:\d+\//.test(url) ? 1 : 0) + (/\/video\.mp4(?:$|\?)/.test(url) ? 1 : 0) -
+      (/^https?:\/\/(?:www\.)?mp4upload\.com\/(?!d\/)/i.test(url) ? 5 : 0);
+    let best = "";
+    for (const url of found) if (!best || score(url) > score(best)) best = url;
+    return best;
+  }
+  unpackPacked(html        )         {
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const packed = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\(\s*'([\s\S]*?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]*?)'\.split\('\|'\)/g;
+    let out = "";
+    for (const m of this.matches(packed, html)) {
+      const code = m[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+      const radix = parseInt(m[2], 10);
+      const words = m[4].split("|");
+      if (!radix || radix > 62) continue;
+      const index = (word        ) => {
+        let n = 0;
+        for (const ch of word) {
+          const d = digits.indexOf(ch);
+          if (d < 0 || d >= radix) return -1;
+          n = n * radix + d;
+        }
+        return n;
+      };
+      out += code.replace(/\b\w+\b/g, (word        ) => {
+        const i = index(word);
+        return i >= 0 && i < words.length && words[i] ? words[i] : word;
+      }) + "\n";
+    }
+    return out;
+  }
+}
