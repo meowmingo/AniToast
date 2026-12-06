@@ -2,7 +2,7 @@
   "id": "AniToast",
   "name": "AniToast",
   "description": "AniToast is an online streaming provider for German subs and dubs.",
-  "notes": "AniToast 1.0.2\n\nMatching and episodes\n• Clean search titles for auto and manual matching, dub entries first.\n• Now loading: all newer-player shows (Black Clover, Dorohedoro, …), grouped episode links with every episode (Bleach, One Piece, …), in-between pages (Blue Lock, Chainsaw Man, 86, …) and movie pages.\n• Specials and recaps no longer replace real episodes.\n\nServers\n• Voe, Byse, Vidmoly, DoodStream and Mp4Upload, on both page layouts.\n• Numbered player servers told apart by where they lead.\n• Deleted videos named in the log; DoodStream redirects followed.\n\nUnder the hood\n• Cleaner code; Byse lists each stream once.",
+  "notes": "AniToast 1.0.2\n\nNew hosters\n• Added wherever feasible: Voe, Byse, Vidmoly, DoodStream and Mp4Upload.\n\nEpisodes\n• Many more shows load: newer-player shows (Black Clover, Dorohedoro), grouped episode lists (Bleach, One Piece), in-between pages (Blue Lock, Chainsaw Man) and movie pages.\n• Specials and recaps no longer replace real episodes.\n\nMatching\n• Clean titles for auto and manual matching, with dub entries first when dub is selected.\n\nFixes\n• Deleted videos are reported clearly in the log.",
   "manifestURI": "https://raw.githubusercontent.com/meowmingo/AniToast/main/manifest.json",
   "version": "1.0.2",
   "author": "Meo",
