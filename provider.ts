@@ -19,8 +19,13 @@
  * Servers: voe, byse (Filemoon's player), vidmoly, doodstream, mp4upload.
  */
 
-/** One server tab of the tab layout and its episode links. */
-type Tab = { name: string; links: { number: number; href: string }[] };
+/**
+ * One server tab of the tab layout and its episode links. A link usually holds
+ * one episode (number === to); a grouped link ("Ep.1-12", "S2:E21-41") holds
+ * number..to, listed on an in-between AnimeToast page.
+ */
+type Tab = { name: string; links: TabLink[] };
+type TabLink = { number: number; to: number; href: string };
 
 /** What the newer player needs for its AJAX calls. */
 type PlayerMeta = { title: string; nonce: string; ajaxUrl: string; servers: { id: string; name: string }[] };
@@ -30,7 +35,7 @@ type Resolved = { videoSources: VideoSource[]; referer: string };
 
 class Provider {
   // Shown in the log lines, so a log tells which version Seanime actually ran.
-  version: string = "1.2.4";
+  version: string = "1.2.5";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
@@ -45,8 +50,9 @@ class Provider {
     mp4upload: /mp4/i,
   };
 
-  // Server ids of the newer player, used when its dropdown can't be read.
-  defaultServerIds: { [server: string]: string } = { voe: "1", byse: "2", vidmoly: "3" };
+  // Server ids of the newer player, used when its dropdown has no names
+  // (AnimeToast lists the servers as "1", "2", "3", "4").
+  defaultServerIds: { [server: string]: string } = { voe: "1", byse: "2", vidmoly: "3", mp4upload: "4" };
 
   getSettings(): Settings {
     return {
@@ -108,10 +114,12 @@ class Provider {
       const tabs = this.parseTabs(pageHtml);
       if (tabs.length > 0) {
         console.log(`[AniToast] Tab layout: ${tabs.map(tab => `${tab.name} (${tab.links.length})`).join(", ")}`);
-        const numbers = [];
+        const numbers: number[] = [];
         for (const tab of tabs) {
           for (const link of tab.links) {
-            if (numbers.indexOf(link.number) === -1) numbers.push(link.number);
+            for (let n = link.number; n <= link.to; n++) {
+              if (numbers.indexOf(n) === -1) numbers.push(n);
+            }
           }
         }
         numbers.sort((a, b) => a - b);
@@ -211,10 +219,13 @@ class Provider {
     if (!tab) {
       throw new Error(`${requestedServer} is not offered for this anime (servers: ${tabs.map(t => t.name).join(", ")})`);
     }
-    const link = tab.links.find(l => l.number === episodeNumber);
+    const link =
+      tab.links.find(l => l.number === episodeNumber && l.to === episodeNumber) ||
+      tab.links.find(l => l.number <= episodeNumber && episodeNumber <= l.to);
     if (!link) {
       throw new Error(`Episode ${episodeNumber} is not available on ${tab.name}`);
     }
+    let grouped = link.to > link.number;
 
     let linkUrl = new URL(link.href, seriesUrl).toString();
     console.log(`[AniToast] Tab "${tab.name}", episode ${episodeNumber}: ${linkUrl}`);
@@ -228,6 +239,17 @@ class Provider {
       console.log(`[AniToast] Player is on another AnimeToast page: ${next}`);
       linkHtml = await this.fetchPage(next, linkUrl);
       linkUrl = next;
+      if (grouped) {
+        // "Ep.1-12" etc.: that page lists the group's episodes in its own tabs.
+        const picked = await this.episodeInGroup(linkHtml, linkUrl, link.number, episodeNumber, requestedServer);
+        linkHtml = picked.html;
+        linkUrl = picked.url;
+        grouped = false;
+        break;
+      }
+    }
+    if (grouped && episodeNumber !== link.number && link.to - link.number > 1) {
+      throw new Error(`Episode ${episodeNumber} is only in a combined file on ${tab.name}`);
     }
 
     const embed = this.findEmbed(linkHtml, requestedServer);
@@ -246,8 +268,14 @@ class Provider {
   /** Newer player: the embed URL from the AJAX endpoint, with the server id from the page's dropdown. */
   async embedFromPlayer(pageHtml: string, requestedServer: string, episodeNumber: number, pageUrl: string): Promise<URL> {
     const metadata = this.parseSeriesMetadata(pageHtml, pageUrl);
-    const listed = metadata.servers.find(s => this.serverLabels[requestedServer].test(s.name));
-    const serverId = listed ? listed.id : metadata.servers.length === 0 ? this.defaultServerIds[requestedServer] : "";
+    const named = metadata.servers.filter(s => !/^\d+$/.test(s.name));
+    const listed = named.find(s => this.serverLabels[requestedServer].test(s.name));
+    const knownId = this.defaultServerIds[requestedServer] || "";
+    const serverId = listed
+      ? listed.id
+      : named.length === 0 && knownId && (metadata.servers.length === 0 || metadata.servers.some(s => s.id === knownId))
+        ? knownId
+        : "";
     if (!serverId) {
       throw new Error(`${requestedServer} is not offered for this anime (servers: ${metadata.servers.map(s => s.name).join(", ") || "unknown"})`);
     }
@@ -292,19 +320,99 @@ class Provider {
       names[match[1]] = this.decodeHtmlEntities(match[2]).trim();
     }
 
-    const tabs = [];
+    const parsed: { name: string; links: (TabLink & { special: boolean })[] }[] = [];
     const paneRegex = /<div[^>]*id="multi_link_tab(\d+)"[^>]*>([\s\S]*?)<\/div>/gi;
     while ((match = paneRegex.exec(html)) !== null) {
       const links = [];
       const linkRegex = /<a[^>]*href="([^"]*\?link=\d+[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
       let link;
       while ((link = linkRegex.exec(match[2])) !== null) {
-        const ep = link[2].replace(/<[^>]+>/g, " ").match(/Ep\.?\s*(\d+)/i);
-        if (ep) links.push({ number: parseInt(ep[1], 10), href: this.decodeHtmlEntities(link[1]) });
+        const label = this.parseEpisodeLabel(this.decodeHtmlEntities(link[2].replace(/<[^>]+>/g, " ")));
+        if (label) links.push({ number: label.from, to: label.to, special: label.special, href: this.decodeHtmlEntities(link[1]) });
       }
-      if (links.length > 0) tabs.push({ name: names[match[1]] || `Tab ${match[1]}`, links });
+      parsed.push({ name: names[match[1]] || `Tab ${match[1]}`, links });
+    }
+
+    // Specials ("OVA", "Movie 1") only count when the page has no numbered
+    // episodes at all, e.g. a movie whose only link is labelled "Movie 1".
+    const numbered = parsed.some(tab => tab.links.some(link => !link.special));
+    const tabs: Tab[] = [];
+    for (const tab of parsed) {
+      const links = tab.links
+        .filter(link => !numbered || !link.special)
+        .map(link => ({ number: link.number, to: link.to, href: link.href }));
+      if (links.length > 0) tabs.push({ name: tab.name, links });
     }
     return tabs;
+  }
+
+  /**
+   * The episodes an episode link holds, from its label:
+   *   "Ep. 5" -> 5, "Ep.5/OVA" -> 5, "Ep.5/Ep.6" -> 5-6,
+   *   "Ep.1-12", "Ep.1-25+OVA", "S2:E21-41", "S8:152-167" -> a group,
+   *   "OVA", "OVA 2", "OVA Ep.1", "Movie 1", "Film 2", "Sp.3" -> a special,
+   *   "Ep.12.5" (recap) -> null.
+   */
+  parseEpisodeLabel(label: string): { from: number; to: number; special: boolean } | null {
+    const text = label.replace(/\s+/g, " ").trim();
+    if (/^(?:OVA|OAD|Sp\b|Sp\.|Special|Movie|Film)/i.test(text) && !/\/\s*Ep\.?\s*\d/i.test(text)) {
+      const n = text.match(/(\d+)\s*$/);
+      const number = n ? parseInt(n[1], 10) : 1;
+      return { from: number, to: number, special: true };
+    }
+    if (/^Ep\.?\s*\d+\.\d/i.test(text)) return null;
+
+    const group = text.match(/^(?:S\d+\s*:\s*)?(?:Ep?\.?\s*)?0*(\d+)\s*-\s*(?:Ep?\.?\s*)?0*(\d+)/i);
+    if (group) {
+      const from = parseInt(group[1], 10);
+      const to = parseInt(group[2], 10);
+      return { from, to: to >= from && to - from <= 2000 ? to : from, special: false };
+    }
+    const pair = text.match(/^Ep\.?\s*0*(\d+)\s*\/\s*Ep\.?\s*0*(\d+)/i);
+    if (pair && +pair[2] === +pair[1] + 1) return { from: +pair[1], to: +pair[2], special: false };
+
+    const single = text.match(/^(?:S\d+\s*:\s*)?E\s*0*(\d+)\b/i) || text.match(/Ep\.?\s*0*(\d+)/i);
+    return single ? { from: parseInt(single[1], 10), to: parseInt(single[1], 10), special: false } : null;
+  }
+
+  /**
+   * A grouped link ("Ep.1-12") opened an in-between page that lists the group's
+   * episodes in its own server tabs. That page is numbered either like the show
+   * (One Piece: "Ep. 62") or from 1 (Bleach "S2:E21-41": "Ep. 1" is episode 21);
+   * the entry the group link opened tells which. Returns the episode's page.
+   */
+  async episodeInGroup(html: string, pageUrl: string, groupFrom: number, episodeNumber: number, server: string): Promise<{ html: string; url: string }> {
+    const linkNo = (href: string) => {
+      const m = href.match(/[?&]link=(\d+)/);
+      return m ? Number(m[1]) : -1;
+    };
+    const current = linkNo(pageUrl);
+    const tabs = this.parseTabs(html);
+    let firstLabel = -1;
+    let home: Tab | undefined;
+    for (const tab of tabs) {
+      for (const link of tab.links) {
+        if (link.number === link.to && linkNo(link.href) === current) {
+          firstLabel = link.number;
+          home = tab;
+        }
+      }
+    }
+    if (!home) {
+      if (episodeNumber === groupFrom) return { html, url: pageUrl };
+      throw new Error(`Could not read the episode list for episode ${episodeNumber} on ${pageUrl}`);
+    }
+
+    const target = episodeNumber - groupFrom + firstLabel;
+    const tab = tabs.find(t => this.serverLabels[server].test(t.name)) || home;
+    const link = tab.links.find(l => l.number === target && l.to === target);
+    if (!link) {
+      throw new Error(`Episode ${episodeNumber} is not available on ${tab.name}`);
+    }
+    const url = new URL(link.href, pageUrl).toString();
+    console.log(`[AniToast] Episode ${episodeNumber} is "${tab.name}" Ep. ${target} there: ${url}`);
+    if (linkNo(url) === current) return { html, url: pageUrl };
+    return { html: await this.fetchPage(url, pageUrl), url };
   }
 
   /**
