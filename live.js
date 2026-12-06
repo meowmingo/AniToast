@@ -1,9 +1,50 @@
+/// <reference path="./online-streaming-provider.d.ts" />
+/// <reference path="./core.d.ts" />
+
+/*
+ * AnimeToast (animetoast.cc) online streaming provider for Seanime.
+ *
+ * Search: AnimeToast's own search page (/?s=...). Every show exists as a
+ * "... Ger Sub" and a "... Ger Dub" page; the result id is the page's slug.
+ *
+ * A show page comes in one of two layouts:
+ *   - Server tabs ("Voe", "FMoon", "VidM", "DoodStream", "Mp4Upload"): each
+ *     tab lists episode links ("?link=N" labelled "Ep. 1"), and the link's page
+ *     shows the hoster's embed. Some links hold a group of episodes ("Ep.1-12",
+ *     "S2:E21-41"), and some embeds sit on an in-between AnimeToast page
+ *     (".../16971-2/?link=0") that has tabs of its own.
+ *   - The newer player (<div class="simple-iframe-player" data-title="...">):
+ *     the episode list and each embed link come from admin-ajax.php
+ *     (action "get_episode_data"), asked per server id. Most players number
+ *     their servers "1".."4" without names, so the hoster behind an id is told
+ *     by the link it returns.
+ *
+ * Servers: voe, byse (Filemoon's player), vidmoly, doodstream, mp4upload.
+ */
+
+/** An episode link of a server tab: episodes from..to (from === to for one episode). */
+                                                              
+
+/** A server tab of the tab layout. */
+                                                        
+
+/** What the newer player's AJAX calls need. */
+                                                                                                           
+
+/** Playable sources and the referer the hoster wants for them. */
+                                                               
+
+/** How a server shows up: its tab/dropdown label, its embed links, its host names and the newer player's usual id. */
+                                                                                   
 
 class Provider {
+  // Printed in the log, so a log shows which version Seanime actually ran.
   version         = "1.2.8";
+
   base         = "https://www.animetoast.cc";
   userAgent         =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
   servers                                 = {
     voe: { label: /\bvoe\b/i, embed: /voe|\/e\/[a-z0-9]+/i, host: /voe/i, playerId: "1" },
     byse: { label: /byse|fmoon|filemoon/i, embed: /byse|filemoon|\/[a-z]\/[a-z0-9]+/i, host: /byse|filemoon/i, playerId: "2" },
@@ -11,16 +52,26 @@ class Provider {
     doodstream: { label: /dood/i, embed: /dood|d0o0d|d000d|ds2play|playmogo/i, host: /dood|d0o0d|d000d|ds2play|playmogo/i, playerId: "" },
     mp4upload: { label: /mp4/i, embed: /mp4upload/i, host: /mp4upload/i, playerId: "4" },
   };
+
+  // Newer player: links already returned, by "page|server id|episode", so
+  // trying every server of an episode asks AnimeToast only once per id.
   playerLinks                         = {};
+
   getSettings()           {
     return { episodeServers: Object.keys(this.servers), supportsDub: true };
   }
+
   log(message        )       {
     console.log("[AniToast] " + message);
   }
+
   warn(message        )       {
     console.error("[AniToast] " + message);
   }
+
+  // ================================================================== search
+
+  /** AnimeToast's search page: one <h3><a href="/slug/">Name Ger Dub</a></h3> per result. */
   async search(options               )                          {
     const html = await this.fetchPage(this.base + "/?s=" + encodeURIComponent(options.query), this.base + "/");
     const found                 = [];
@@ -28,6 +79,7 @@ class Provider {
       const page = this.siteUrl(this.attribute(m[1], "href"));
       const slug = page ? this.slug(page.pathname) : "";
       if (!slug || slug.indexOf("/") !== -1 || found.some(r => r.id === slug)) continue;
+
       const name = this.plainText(m[2]);
       const dub = /\bdub\b/i.test(name) || /-dub(?:-|$)/i.test(slug);
       const title = name.replace(/\s*\bGer\s*(?:Sub|Dub)\b.*$/i, "").trim() || name;
@@ -37,6 +89,9 @@ class Provider {
     if (!options.dub) return found;
     return found.filter(r => r.subOrDub === "dub").concat(found.filter(r => r.subOrDub !== "dub"));
   }
+
+  // ================================================================ episodes
+
   async findEpisodes(id        )                            {
     const showUrl = this.showUrl(id);
     this.log(`v${this.version}: episode list for ${showUrl}`);
@@ -54,6 +109,8 @@ class Provider {
         if (numbers.length === 0) throw new Error("the server tabs list no episodes");
         return numbers.sort((a, b) => a - b).map(n => ({ id: `${id}-${n}`, number: n, title: `Episode ${n}`, url: showUrl }));
       }
+
+      // The newer player: AnimeToast's AJAX endpoint lists the episodes.
       const player = this.readPlayer(html, showUrl);
       const answer = await this.askPlayer(player, showUrl, player.servers.length > 0 ? player.servers[0].id : "1", 0);
       const list        = answer && answer.success === true && answer.data && Array.isArray(answer.data.episodes) ? answer.data.episodes : [];
@@ -73,13 +130,18 @@ class Provider {
       throw new Error("AniToast could not list the episodes: " + reason);
     }
   }
+
+  // ================================================================= servers
+
   async findEpisodeServer(episode                , server        )                         {
     const name = (server ? String(server) : "voe").toLowerCase().trim();
     this.log(`v${this.version}: episode ${episode && episode.number} on "${name}"`);
     const spec = this.servers[name];
     if (!spec) throw new Error(`"${server}" is not supported by AniToast`);
+
     const number = Number(episode && episode.number);
     if (!(number >= 1) || number % 1 !== 0) throw new Error("Invalid episode number");
+
     const showUrl = this.episodeShowUrl(episode);
     const html = await this.fetchPage(showUrl, this.base + "/");
     const tabs = this.parseTabs(html);
@@ -88,17 +150,21 @@ class Provider {
       : await this.embedFromPlayer(html, name, number, showUrl);
     this.log(`${name} embed: ${embed.origin}${embed.pathname}`);
     if (embed.protocol !== "https:") throw new Error(`AniToast gave an insecure ${name} link`);
+
     let stream        ;
     if (name === "voe") stream = await this.resolveVoe(embed, showUrl);
     else if (name === "byse") stream = await this.resolveByse(embed);
     else if (name === "vidmoly") stream = await this.resolveVidmoly(embed, showUrl);
     else if (name === "doodstream") stream = await this.resolveDoodStream(embed, showUrl);
     else stream = await this.resolveMp4Upload(embed, showUrl);
+
     const kinds = stream.videoSources.map(s => s.type).join(", ");
     this.log(`${name}: ${stream.videoSources.length} source(s)${kinds ? " " + kinds : ""}`);
     if (stream.videoSources.length === 0) throw new Error(`No playable ${name} video for episode ${number}`);
     return { server: name, headers: { Referer: stream.referer, "User-Agent": this.userAgent }, videoSources: stream.videoSources };
   }
+
+  /** Tab layout: the episode's link in the server's tab, then the embed on that link's page. */
   async embedFromTabs(tabs             , name        , number        , showUrl        )               {
     const tab = tabs.find(t => this.servers[name].label.test(t.name));
     if (!tab) throw new Error(`${name} is not offered for this anime (servers: ${tabs.map(t => t.name).join(", ")})`);
@@ -106,10 +172,13 @@ class Provider {
       tab.links.find(l => l.from === number && l.to === number) ||
       tab.links.find(l => l.from <= number && number <= l.to);
     if (!link) throw new Error(`Episode ${number} is not available on ${tab.name}`);
+
     let pageUrl = new URL(link.href, showUrl).toString();
     this.log(`tab "${tab.name}", episode ${number}: ${pageUrl}`);
     let html = await this.fetchPage(pageUrl, showUrl);
     let group = link.to > link.from;
+
+    // The player area may only link to an in-between AnimeToast page.
     for (let hop = 0; hop < 2; hop++) {
       const next = this.innerPlayerPage(html, pageUrl);
       if (!next) break;
@@ -117,6 +186,7 @@ class Provider {
       html = await this.fetchPage(next, pageUrl);
       pageUrl = next;
       if (group) {
+        // A grouped link's page lists the group's episodes in its own tabs.
         const picked = await this.episodeInGroup(html, pageUrl, link.from, number, name);
         html = picked.html;
         pageUrl = picked.url;
@@ -127,17 +197,26 @@ class Provider {
     if (group && number !== link.from && link.to - link.from > 1) {
       throw new Error(`Episode ${number} is only in a combined file on ${tab.name}`);
     }
+
     const embed = this.findEmbed(html, name);
     if (embed) return new URL(embed, pageUrl);
     if (html.indexOf("simple-iframe-player") !== -1) return this.embedFromPlayer(html, name, number, pageUrl);
+
     this.warn(`no embed on ${pageUrl}; player area: ${this.playerArea(html).slice(0, 400).replace(/\s+/g, " ") || "missing"}`);
     throw new Error(`No ${name} embed found for episode ${number}`);
   }
+
+  /**
+   * Newer player: the embed link from AnimeToast's AJAX endpoint. A named
+   * dropdown says which id to ask; with an unnamed one ("1".."4"), the ids are
+   * asked in turn (the usual one first) until a link leads to the wanted hoster.
+   */
   async embedFromPlayer(html        , name        , number        , pageUrl        )               {
     const player = this.readPlayer(html, pageUrl);
     const spec = this.servers[name];
     const missing = () =>
       new Error(`${name} is not offered for this anime (servers: ${player.servers.map(s => s.label).join(", ") || "unknown"})`);
+
     const named = player.servers.filter(s => !/^\d+$/.test(s.label));
     const listed = named.find(s => spec.label.test(s.label));
     let ids          ;
@@ -149,6 +228,7 @@ class Provider {
       const all = player.servers.length > 0 ? player.servers.map(s => s.id) : ["1", "2", "3", "4"];
       ids = spec.playerId && all.indexOf(spec.playerId) !== -1 ? [spec.playerId].concat(all.filter(id => id !== spec.playerId)) : all;
     }
+
     for (const id of ids) {
       const url = await this.playerLink(player, pageUrl, id, number);
       if (!url) continue;
@@ -161,10 +241,13 @@ class Provider {
     if (listed) throw new Error(`AniToast has no ${name} link for episode ${number}`);
     throw missing();
   }
+
+  /** One server id's embed link for an episode (null if AnimeToast gives none). */
   async playerLink(player        , pageUrl        , id        , number        )                      {
     const key = [pageUrl, id, number].join("|");
     if (this.playerLinks[key]) return this.playerLinks[key];
     if (Object.keys(this.playerLinks).length > 200) this.playerLinks = {};
+
     const answer = await this.askPlayer(player, pageUrl, id, number);
     const link = answer && answer.success === true && answer.data ? String(answer.data.url || "") : "";
     if (!link) {
@@ -174,13 +257,20 @@ class Provider {
     this.playerLinks[key] = new URL(link, this.base);
     return this.playerLinks[key];
   }
+
+  // ============================================================== tab layout
+
+  /** The server tabs in page order, with the episodes of each link. */
   parseTabs(html        )              {
+    // Tab headers: <a data-toggle="tab" href="...#multi_link_tab3">Voe</a>
     const names                              = {};
     for (const m of this.matches(/<a\b([^>]*)>([^<]*)<\/a>/gi, html)) {
       const href = this.attribute(m[1], "href");
       const cut = href.indexOf("#multi_link_tab");
       if (cut !== -1 && this.attribute(m[1], "data-toggle") === "tab") names[href.slice(cut + 15)] = this.unescapeHtml(m[2]).trim();
     }
+
+    // Tab panes: <div id="multi_link_tab3" ...> episode links </div>
     const raw                                                                    = [];
     const marker = 'id="multi_link_tab';
     for (let at = html.indexOf(marker); at !== -1; at = html.indexOf(marker, at + marker.length)) {
@@ -188,6 +278,7 @@ class Provider {
       const open = html.indexOf(">", at);
       const close = html.indexOf("</div>", open);
       if (!/^\d+$/.test(index) || open === -1 || close === -1) continue;
+
       const links                                         = [];
       for (const a of this.matches(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, html.slice(open + 1, close))) {
         const href = this.attribute(a[1], "href");
@@ -197,6 +288,9 @@ class Provider {
       }
       raw.push({ name: names[index] || "Tab " + index, links });
     }
+
+    // Specials ("OVA", "Movie 1") count only on pages without numbered
+    // episodes, e.g. a movie whose single link is labelled "Movie 1".
     const numbered = raw.some(t => t.links.some(l => !l.special));
     const tabs              = [];
     for (const t of raw) {
@@ -205,6 +299,14 @@ class Provider {
     }
     return tabs;
   }
+
+  /**
+   * The episodes a link's label stands for:
+   *   "Ep. 5" -> 5, "Ep.5/OVA" -> 5, "Ep.5/Ep.6" -> 5-6,
+   *   "Ep.1-12", "Ep.1-25+OVA", "S2:E21-41", "S8:152-167" -> a group,
+   *   "OVA", "OVA 2", "OVA Ep.1", "Movie 1", "Film 2", "Sp.3" -> a special,
+   *   "Ep.12.5" (a recap) -> null.
+   */
   parseEpisodeLabel(label        )                                                        {
     const text = label.replace(/\s+/g, " ").trim();
     if (/^(?:OVA|OAD|Sp\b|Sp\.|Special|Movie|Film)/i.test(text) && !/\/\s*Ep\.?\s*\d/i.test(text)) {
@@ -213,6 +315,7 @@ class Provider {
       return { from: n, to: n, special: true };
     }
     if (/^Ep\.?\s*\d+\.\d/i.test(text)) return null;
+
     const group = text.match(/^(?:S\d+\s*:\s*)?(?:Ep?\.?\s*)?0*(\d+)\s*-\s*(?:Ep?\.?\s*)?0*(\d+)/i);
     if (group) {
       const from = parseInt(group[1], 10);
@@ -221,9 +324,17 @@ class Provider {
     }
     const pair = text.match(/^Ep\.?\s*0*(\d+)\s*\/\s*Ep\.?\s*0*(\d+)/i);
     if (pair && +pair[2] === +pair[1] + 1) return { from: +pair[1], to: +pair[2], special: false };
+
     const single = text.match(/^(?:S\d+\s*:\s*)?E\s*0*(\d+)\b/i) || text.match(/Ep\.?\s*0*(\d+)/i);
     return single ? { from: parseInt(single[1], 10), to: parseInt(single[1], 10), special: false } : null;
   }
+
+  /**
+   * A grouped link ("Ep.1-12") opened an in-between page whose tabs list the
+   * group's episodes. Those are numbered like the show (One Piece: "Ep. 62")
+   * or from 1 (Bleach "S2:E21-41": "Ep. 1" is episode 21); the entry the
+   * group link opened shows which. Returns the wanted episode's page.
+   */
   async episodeInGroup(html        , pageUrl        , groupFrom        , number        , name        )                                         {
     const linkNumber = (href        ) => {
       const m = href.match(/[?&]link=(\d+)/);
@@ -245,6 +356,7 @@ class Provider {
       if (number === groupFrom) return { html, url: pageUrl };
       throw new Error(`Could not read the episode list for episode ${number} on ${pageUrl}`);
     }
+
     const label = number - groupFrom + openedLabel;
     const tab = tabs.find(t => this.servers[name].label.test(t.name)) || openedTab;
     const link = tab.links.find(l => l.from === label && l.to === label);
@@ -254,6 +366,11 @@ class Provider {
     if (linkNumber(url) === opened) return { html, url: pageUrl };
     return { html: await this.fetchPage(url, pageUrl), url };
   }
+
+  /**
+   * The hoster embed on an episode page ("" if none): an iframe in the player
+   * area, or a hoster link with a preview image (<a href="https://voe.sx/x"><img></a>).
+   */
   findEmbed(html        , name        )         {
     const candidates           = [];
     const collect = (text        , tag        , attributes          ) => {
@@ -265,15 +382,19 @@ class Provider {
         if (candidates.indexOf(src) === -1) candidates.push(src);
       }
     };
+
     const area = this.playerArea(html);
     if (area) {
       collect(area, /<iframe\b([^>]*)>/gi, ["data-src", "src"]);
       collect(area, /<a\b([^>]*)>/gi, ["href"]);
     }
     if (candidates.length === 0 && !this.innerPlayerPage(html, this.base)) collect(html, /<iframe\b([^>]*)>/gi, ["data-src", "src"]);
+
     const pick = candidates.find(src => this.servers[name].embed.test(src)) || candidates[0] || "";
     return pick ? this.embedForm(pick, name) : "";
   }
+
+  /** The inside of the page's #player-embed element ("" if there is none). */
   playerArea(html        )         {
     const at = html.indexOf('id="player-embed"');
     if (at < 0) return "";
@@ -281,6 +402,8 @@ class Provider {
     const close = html.indexOf("</div>", open);
     return open === -1 ? "" : close === -1 ? html.slice(open + 1, open + 3000) : html.slice(open + 1, close);
   }
+
+  /** An AnimeToast page the player area links to instead of a hoster (".../16971-2/?link=0"), or "". */
   innerPlayerPage(html        , pageUrl        )         {
     for (const m of this.matches(/<(?:a|iframe)\b([^>]*)>/gi, this.playerArea(html))) {
       const target = this.attribute(m[1], "href") || this.attribute(m[1], "data-src") || this.attribute(m[1], "src");
@@ -291,6 +414,8 @@ class Provider {
     }
     return "";
   }
+
+  /** A hoster's page link as its embed link: voe.sx/<id> -> voe.sx/e/<id>, dood.../d/<id> -> .../e/<id>. */
   embedForm(link        , name        )         {
     let url     ;
     try {
@@ -307,7 +432,12 @@ class Provider {
     }
     return url.toString();
   }
+
+  // =========================================================== newer player
+
+  /** The newer player's title, AJAX endpoint, nonce and server dropdown. */
   readPlayer(html        , pageUrl        )         {
+    // var iframe_loader = {"ajax_url": "...", "nonce": "..."};
     let loader      = {};
     const assigned = html.search(/iframe_loader\s*=\s*\{/);
     if (assigned !== -1) {
@@ -321,6 +451,7 @@ class Provider {
     const tag = (html.match(/<div\b[^>]*simple-iframe-player[^>]*>/i) || [""])[0];
     const title = this.attribute(tag, "data-title").trim();
     const nonce = String(loader.nonce || "").trim();
+
     const servers                                  = [];
     const list = (html.match(/<select\b[^>]*server-select[^>]*>([\s\S]*?)<\/select>/i) || ["", ""])[1];
     for (const m of this.matches(/<option\b([^>]*)>([\s\S]*?)<\/option>/gi, list)) {
@@ -329,19 +460,40 @@ class Provider {
     }
     this.log("player " + JSON.stringify({ title, nonce: nonce !== "", servers: servers.map(s => s.id + "=" + s.label) }));
     if (title === "" || nonce === "") throw new Error("AniToast page has neither server tabs nor the episode player");
+
     const endpoint = this.siteUrl(String(loader.ajax_url || "/wp-admin/admin-ajax.php"), pageUrl);
     if (!endpoint) throw new Error("AniToast's player endpoint is on another site");
     return { title, nonce, endpoint: endpoint.toString(), servers };
   }
+
+  /** POST get_episode_data: episode 0 asks for the episode list, any other for that episode's embed link. */
   async askPlayer(player        , referer        , server        , episode        )               {
     const form = [["action", "get_episode_data"], ["title", player.title], ["server", server], ["nonce", player.nonce]];
     if (episode > 0) form.push(["episode", String(episode)]);
     const response = await this.request(player.endpoint, {
-      Accept: "application/json, *
+      Accept: "application/json, */*;q=0.8",
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      "X-Requested-With": "XMLHttpRequest",
+      Origin: this.base,
+      Referer: referer,
+    }, form.map(pair => encodeURIComponent(pair[0]) + "=" + encodeURIComponent(pair[1])).join("&"));
+    const text = await response.text();
+    try {
+      return JSON.parse(text);
+    } catch (_error) {
+      throw new Error(`AniToast's player answered no JSON (HTTP ${response.status})`);
+    }
+  }
+
+  /** The reason in a failed player answer. */
   playerMessage(answer     )         {
     if (answer && answer.data && answer.data.message) return answer.data.message;
     return answer && answer.message ? answer.message : "no details";
   }
+
+  // ============================================================ page helpers
+
+  /** A request with the browser user agent (35 s timeout); a body makes it a POST. */
   request(url        , headers                            , body         )                         {
     const all                             = { "User-Agent": this.userAgent };
     for (const key of Object.keys(headers)) all[key] = headers[key];
@@ -349,14 +501,21 @@ class Provider {
       ? fetch(url, { headers: all, timeout: 35 })
       : fetch(url, { method: "POST", headers: all, body, timeout: 35 });
   }
+
+  /** GET a page like a browser does: HTML accept header and a referer. */
   getPage(url        , referer        )                         {
-    return this.request(url, { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*
+    return this.request(url, { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", Referer: referer });
+  }
+
+  /** An AnimeToast page's HTML; throws on an HTTP error. */
   async fetchPage(url        , referer        )                  {
     const response = await this.getPage(url, referer);
     this.log(`page ${url}: HTTP ${response.status}`);
     if (!response.ok) throw new Error(`AniToast page request failed: HTTP ${response.status}`);
     return response.text();
   }
+
+  /** Every match of a global regex in a text. */
   matches(re        , text        )                    {
     const all                    = [];
     re.lastIndex = 0;
@@ -366,6 +525,8 @@ class Provider {
     }
     return all;
   }
+
+  /** A link as a URL on AnimeToast (relative links are resolved), or null for other sites. */
   siteUrl(link        , from         )             {
     try {
       const url = new URL(link, from || this.base);
@@ -374,12 +535,18 @@ class Provider {
       return null;
     }
   }
+
+  /** A path without its leading and trailing slashes. */
   slug(path        )         {
     return String(path).split("/").filter(part => part !== "").join("/");
   }
+
+  /** A show's page URL from its id (the page slug). */
   showUrl(id        )         {
     return this.base + "/" + this.slug(id) + "/";
   }
+
+  /** The show page an episode belongs to: its url, else the slug in its id ("<slug>-<number>"). */
   episodeShowUrl(episode                )         {
     if (episode && episode.url) {
       const url = this.siteUrl(episode.url);
@@ -391,6 +558,8 @@ class Provider {
     if (cut <= 0 || !/^\d+$/.test(id.slice(cut + 1))) throw new Error("Could not tell the AniToast show from the episode");
     return this.showUrl(id.slice(0, cut));
   }
+
+  /** An attribute's value in a tag or a tag's attribute text ("" if missing). */
   attribute(tag        , name        )         {
     const found = new RegExp("(?:^|[\\s<\"'])" + name + "\\s*=\\s*", "i").exec(tag);
     if (!found) return "";
@@ -399,13 +568,19 @@ class Provider {
     const value = quote === '"' || quote === "'" ? rest.slice(1, rest.indexOf(quote, 1)) : rest.split(/[\s>]/)[0];
     return this.unescapeHtml(value);
   }
+
+  /** HTML as plain text: tags dropped, entities decoded, spaces collapsed. */
   plainText(html        )         {
     return this.unescapeHtml(html.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
   }
+
+  /** The <title> of a page ("" if none). */
   pageTitle(html        )         {
     const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     return m ? this.plainText(m[1]) : "";
   }
+
+  /** A hoster's "this video is gone" message (page title or first heading), or "". */
   removedNotice(html        )         {
     const heading = (html.match(/<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/i) || ["", ""])[1];
     for (const text of [this.pageTitle(html), this.plainText(heading)]) {
@@ -413,6 +588,8 @@ class Provider {
     }
     return "";
   }
+
+  /** Where a meta refresh or a script ("location = ...") sends the page, or "". */
   pageRedirect(html        , base        )         {
     const meta = html.match(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*?url=['"]?([^"'>\s;]+)/i);
     const script = html.match(/location(?:\.href)?\s*=\s*["']([^"']+)["']|location\.(?:replace|assign)\(\s*["']([^"']+)["']/i);
@@ -425,6 +602,8 @@ class Provider {
       return "";
     }
   }
+
+  /** HTML entities to characters: &amp; &quot; &#39; &#8217; &#x2019; ... */
   unescapeHtml(text        )         {
     const named                             = {
       amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ", hellip: "…", ndash: "–", mdash: "—", rsquo: "’", lsquo: "‘",
@@ -438,30 +617,43 @@ class Provider {
       return value !== undefined ? value : whole;
     });
   }
+
+  /** A playable source; the quality must be unique per episode server. */
   source(url        , type                 , quality         = "auto")              {
     return { url, type, quality, subtitles: [] };
   }
+
+  /** A video URL's type from its file extension. */
   typeOf(url        )                  {
     const path = url.split("?")[0].split("#")[0].toLowerCase();
     if (path.slice(-5) === ".m3u8") return "m3u8";
     return path.slice(-4) === ".mp4" ? "mp4" : "unknown";
   }
+
+  /** Base64 or base64url text as hex (padding added when missing). */
   base64Hex(text        )         {
     let value = String(text).split("-").join("+").split("_").join("/").replace(/\s+/g, "");
     while (value.length % 4 !== 0) value += "=";
     const bytes = CryptoJS.enc.Base64.parse(value);
     return CryptoJS.enc.Hex.stringify(bytes);
   }
+
+  /** Hex as text: one character per byte, or UTF-8. */
   hexText(hex        , utf8         )         {
     const bytes = CryptoJS.enc.Hex.parse(hex);
     return utf8 ? CryptoJS.enc.Utf8.stringify(bytes) : CryptoJS.enc.Latin1.stringify(bytes);
   }
+
+  // ===================================================================== VOE
+
+  /** VOE: the embed page forwards to VOE's current player domain, whose page carries the encoded stream data. */
   async resolveVoe(embed     , referer        )                  {
     let response = await this.getPage(embed.toString(), referer);
     this.log(`voe page: HTTP ${response.status}`);
     if (!response.ok) throw new Error(`Voe request failed: HTTP ${response.status}`);
     let html = await response.text();
     let pageUrl = response.url || embed.toString();
+
     if (!this.voeData(html)) {
       const next = this.pageRedirect(html, pageUrl);
       if (!next) throw new Error("Voe page has neither stream data nor a forward link");
@@ -471,6 +663,7 @@ class Provider {
       html = await response.text();
       pageUrl = response.url || next;
     }
+
     const data = this.voeData(html);
     if (!data) throw new Error("Voe page has no stream data");
     const info = JSON.parse(this.decodeVoe(data)) || {};
@@ -479,6 +672,8 @@ class Provider {
     const videoSources = hls ? [this.source(hls, "m3u8")] : file ? [this.source(file, "mp4")] : [];
     return { videoSources, referer: pageUrl };
   }
+
+  /** The encoded string in VOE's <script type="application/json">["..."]</script>, or "". */
   voeData(html        )         {
     const marker = html.search(/type=["']application\/json["']/i);
     if (marker === -1) return "";
@@ -493,6 +688,12 @@ class Provider {
       return "";
     }
   }
+
+  /**
+   * VOE's stream data, decoded: letters rotated by 13, filler pairs removed,
+   * Base64, every character moved back by 3 and the order reversed, Base64
+   * again; the result is JSON.
+   */
   decodeVoe(data        )         {
     const plain = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     const turned = "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm";
@@ -502,16 +703,22 @@ class Provider {
       rotated += at === -1 ? ch : turned[at];
     }
     for (const filler of "@$ ^^ ~@ %? *~ !! #&".split(" ")) rotated = rotated.split(filler).join("");
+
     const once = this.hexText(this.base64Hex(rotated), false);
     const back           = [];
     for (let i = 0; i < once.length; i++) back.push(String.fromCharCode(once.charCodeAt(i) - 3));
     return this.hexText(this.base64Hex(back.reverse().join("")), true);
   }
+
+  // ================================================================= Vidmoly
+
+  /** Vidmoly: a JW Player page whose setup lists the files ("sources: [{file: "..."}]"). */
   async resolveVidmoly(embed     , referer        )                  {
     const response = await this.getPage(embed.toString(), referer);
     this.log(`vidmoly page: HTTP ${response.status}`);
     if (!response.ok) throw new Error(`Vidmoly request failed: HTTP ${response.status}`);
     const html = await response.text();
+
     const start = html.search(/sources\s*:\s*\[/i);
     if (start === -1) throw new Error("Vidmoly page has no player sources");
     const setup = html.slice(start, html.indexOf("]", start) + 1);
@@ -524,6 +731,13 @@ class Provider {
     if (videoSources.length === 0) throw new Error("Vidmoly's player sources have no file");
     return { videoSources, referer: response.url || embed.toString() };
   }
+
+  // ==================================================================== Byse
+
+  /**
+   * Byse (Filemoon's player): an /e/<id> page loads /api/videos/<id>, whose
+   * "playback" object holds the sources encrypted with AES-256-GCM.
+   */
   async resolveByse(embed     )                  {
     const path = embed.pathname.split("/");
     const id = path.length >= 3 && path[1].length === 1 && /^[A-Za-z0-9]+$/.test(path[2]) ? path[2] : "";
@@ -531,9 +745,11 @@ class Provider {
     const response = await this.request(`${embed.origin}/api/videos/${id}`, {});
     this.log(`byse api: HTTP ${response.status}`);
     if (!response.ok) throw new Error(`Byse request failed: HTTP ${response.status}`);
+
     const answer = await response.json();
     const decrypted = answer && answer.playback ? this.decryptByse(answer.playback) : "";
     if (!decrypted) throw new Error("Byse's playback data could not be decrypted");
+
     const found        = JSON.parse(decrypted).sources || [];
     const videoSources = found
       .filter(entry => entry && typeof entry.url === "string")
@@ -544,16 +760,26 @@ class Provider {
       });
     return { videoSources, referer: embed.toString() };
   }
+
+  /**
+   * Byse's playback data: the AES key is the two key parts named by "version"
+   * (the v-th and the (31-v)-th) or, without a usable version, all parts in
+   * order; the payload is GCM ciphertext with a 16-byte tag at the end (not
+   * checked). GCM encrypts with a counter that starts at 2 after the 12-byte
+   * IV, so the keystream is AES(IV + counter) for counters 2, 3, ...
+   */
   decryptByse(playback     )         {
     const parts           = Array.isArray(playback.key_parts) ? playback.key_parts : [];
     if (parts.length === 0 || typeof playback.iv !== "string" || typeof playback.payload !== "string") return "";
     const v = Number(playback.version);
     const pair = v % 1 === 0 && v >= 1 && v <= 20 && v <= parts.length && 31 - v <= parts.length;
     const key = (pair ? [parts[v - 1], parts[30 - v]] : parts).map(p => this.base64Hex(p)).join("");
+
     const iv = this.base64Hex(playback.iv);
     const sealed = this.base64Hex(playback.payload);
     if (iv.length !== 24 || sealed.length <= 32) return "";
     const cipher = sealed.slice(0, -32);
+
     const out           = [];
     for (let at = 0, counter = 2; at < cipher.length; at += 32, counter++) {
       const chunk = cipher.slice(at, at + 32);
@@ -561,11 +787,20 @@ class Provider {
     }
     return this.hexText(out.join(""), true);
   }
+
+  /**
+   * AES of one 16-byte block (hex in, hex out). CryptoJS here only does
+   * AES-CBC with PKCS#7 padding; an empty message encrypts to
+   * AES(IV xor padding block), so the block is xored with the padding block
+   * and passed as the IV.
+   */
   aesBlock(keyHex        , blockHex        )         {
     const padding = "10".repeat(16);
     const encrypted = CryptoJS.AES.encrypt("", CryptoJS.enc.Hex.parse(keyHex), { iv: CryptoJS.enc.Hex.parse(this.xorHex(blockHex, padding)) });
     return encrypted.toString(CryptoJS.enc.Hex).slice(0, 32);
   }
+
+  /** Two hex strings xored byte by byte, as long as the first. */
   xorHex(a        , b        )         {
     const bytes           = [];
     for (let i = 0; i + 1 < a.length; i += 2) {
@@ -574,12 +809,22 @@ class Provider {
     }
     return bytes.join("");
   }
+
+  // ============================================================== DoodStream
+
+  /**
+   * DoodStream: the embed page names a "/pass_md5/..." URL that answers the
+   * file's base URL; the playable URL is that base + 10 random characters +
+   * "?token=<last part of the pass_md5 path>&expiry=<now>".
+   */
   async resolveDoodStream(embed     , referer        )                  {
     const response = await this.getPage(embed.toString(), referer);
     this.log(`doodstream page: HTTP ${response.status}`);
     if (!response.ok) throw new Error(`DoodStream request failed: HTTP ${response.status}`);
     let html = await response.text();
     let pageUrl = response.url || embed.toString();
+
+    // Some DoodStream domains answer with a page forwarding to another one.
     if (html.indexOf("/pass_md5/") === -1) {
       const next = this.pageRedirect(html, pageUrl);
       if (next) {
@@ -592,7 +837,9 @@ class Provider {
       }
     }
     const origin = new URL(pageUrl).origin;
+    // DoodStream serves the file only with its own site as referer.
     const failed = { videoSources: [], referer: origin + "/" };
+
     const pass = html.match(/\/pass_md5\/[^'"\s<>]+/);
     if (!pass) {
       const gone = this.removedNotice(html);
@@ -600,12 +847,14 @@ class Provider {
       else this.warn(`doodstream: no pass_md5 link (length ${html.length}, title "${this.pageTitle(html)}"): ${html.replace(/<(style|svg)[\s\S]*?<\/\1>/gi, " ").replace(/\s+/g, " ").slice(0, 400)}`);
       return failed;
     }
+
     const passResponse = await this.request(origin + pass[0], { Referer: pageUrl });
     const base = String(await passResponse.text()).trim();
     if (!/^https?:\/\//i.test(base)) {
       this.warn(`doodstream: pass_md5 gave no URL (HTTP ${passResponse.status}): ${base.slice(0, 80)}`);
       return failed;
     }
+
     const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let random = "";
     for (let i = 0; i < 10; i++) random += letters.charAt(Math.floor(Math.random() * letters.length));
@@ -613,13 +862,19 @@ class Provider {
     this.log(`doodstream file on ${new URL(url).origin}`);
     return { videoSources: [this.source(url, "mp4")], referer: failed.referer };
   }
+
+  // =============================================================== Mp4Upload
+
+  /** Mp4Upload: the player setup, often packed, names the .mp4 file. */
   async resolveMp4Upload(embed     , referer        )                  {
     const response = await this.getPage(embed.toString(), referer);
     this.log(`mp4upload page: HTTP ${response.status}`);
     if (!response.ok) throw new Error(`Mp4Upload request failed: HTTP ${response.status}`);
     const html = await response.text();
+
     const unpacked = this.unpackPacked(html);
     const url = this.findMp4File(html + "\n" + unpacked);
+    // Mp4Upload serves the file only with its own site as referer.
     const site = "https://www.mp4upload.com/";
     if (!url) {
       const gone = this.removedNotice(html);
@@ -634,6 +889,12 @@ class Provider {
     this.log("mp4upload file: " + url.split("?")[0]);
     return { videoSources: [this.source(url, "mp4")], referer: site };
   }
+
+  /**
+   * The video file in a player page: a full URL whose path ends in ".mp4"
+   * (then a quote, "?" or the end, so "www.mp4upload.com" itself never
+   * counts). Mp4Upload's file servers look like a4.mp4upload.com:183/d/.../video.mp4.
+   */
   findMp4File(text        )         {
     const found           = [];
     for (const m of this.matches(/https?:(?:\\?\/){2}[^"'\s<>()]+?\.mp4(?=[?#"'\s<>\\,);]|$)(?:\?[^"'\s<>\\)]*)?/gi, text)) {
@@ -647,6 +908,8 @@ class Provider {
     for (const url of found) if (!best || score(url) > score(best)) best = url;
     return best;
   }
+
+  /** Unpacks Dean Edwards' packer: eval(function(p,a,c,k,e,d){...}('code',radix,count,'words'.split('|'))). */
   unpackPacked(html        )         {
     const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const packed = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\(\s*'([\s\S]*?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]*?)'\.split\('\|'\)/g;
