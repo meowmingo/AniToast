@@ -2,7 +2,7 @@
   "id": "AniToast",
   "name": "AniToast",
   "description": "AniToast is an online streaming provider for German subs and dubs.",
-  "notes": "What's new in 1.0.6\n• The extension's code was rewritten from the ground up: new search, episode lists, newer-player handling and Voe, Vidmoly and Byse decoding. Everything plays as before.\n• Byse no longer lists a second copy of each stream on a backup server.\n\nAlso recently (1.0.1–1.0.5)\n• Newer-player shows work again (Black Clover, Dorohedoro, …), with Voe, Byse, Vidmoly and Mp4Upload told apart by their links.\n• Grouped episode links (\"Ep.1-12\", \"S2:E21-41\") reach every episode: Bleach, One Piece, The Quintessential Quintuplets and more.\n• Episodes whose player sits on an in-between AnimeToast page play again (Blue Lock, Chainsaw Man, 86, …).\n• Movie pages labelled \"Movie 1\" show their episode; deleted videos are named as such in the log.",
+  "notes": "What's new in 1.0.6\n• Code cleanup: shorter, more consistent code. Nothing changes in what plays.\n• Byse lists each stream once.\n\nAlso recently (1.0.1–1.0.5)\n• Newer-player shows work again (Black Clover, Dorohedoro, …), with Voe, Byse, Vidmoly and Mp4Upload told apart by their links.\n• Grouped episode links (\"Ep.1-12\", \"S2:E21-41\") reach every episode: Bleach, One Piece, The Quintessential Quintuplets and more.\n• Episodes whose player sits on an in-between AnimeToast page play again (Blue Lock, Chainsaw Man, 86, …).\n• Movie pages labelled \"Movie 1\" show their episode; deleted videos are named as such in the log.",
   "manifestURI": "https://raw.githubusercontent.com/meowmingo/AniToast/main/manifest.json",
   "version": "1.0.6",
   "author": "Meo",

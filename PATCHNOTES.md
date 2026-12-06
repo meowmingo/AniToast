@@ -4,12 +4,9 @@ Versions are the manifest version that Seanime shows. The log line
 `[AniToast] vX.Y.Z` names the provider code's own version.
 
 ## 1.0.6 (6 Dec 2026, code 1.2.8)
-- The whole provider was rewritten from the ground up: search, episode lists,
-  the newer player and the Voe, Vidmoly and Byse decoding are new code, and
-  the tab, grouped-link, in-between, DoodStream and Mp4Upload parts were
-  restructured around shared helpers. Behaviour is unchanged (all 130 test
-  checks pass, including new ones for search).
-- Byse no longer lists a second copy of each stream on a backup server.
+- Code cleanup: shorter, more consistent code built around shared helpers.
+  Nothing changes in what plays.
+- Byse lists each stream once.
 
 ## 1.0.5 (6 Dec 2026, code 1.2.7)
 - Tidier code: one helper for the browser-style page requests, and an
