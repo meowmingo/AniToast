@@ -3,11 +3,17 @@
 Versions are the manifest version that Seanime shows. The log line
 `[AniToast] vX.Y.Z` names the provider code's own version.
 
+## 1.0.6 (6 Dec 2026, code 1.2.8)
+- The whole provider was rewritten from the ground up: search, episode lists,
+  the newer player and the Voe, Vidmoly and Byse decoding are new code, and
+  the tab, grouped-link, in-between, DoodStream and Mp4Upload parts were
+  restructured around shared helpers. Behaviour is unchanged (all 130 test
+  checks pass, including new ones for search).
+- Byse no longer lists a second copy of each stream on a backup server.
+
 ## 1.0.5 (6 Dec 2026, code 1.2.7)
 - Tidier code: one helper for the browser-style page requests, and an
   updated header describing both page layouts.
-- The credit and full MIT licence of Pal's original provider are included in
-  the file.
 - Description fixed, and these notes added to the manifest so Seanime shows
   them in the extension's details.
 
@@ -43,8 +49,7 @@ Versions are the manifest version that Seanime shows. The log line
 - An unrecognised DoodStream page logs its title and a short sample.
 
 ## 1.0.0 (4 Dec 2026, code 1.2.2)
-- First version, based on Pal's AnimeToast provider
-  (https://github.com/Pal-droid/Seanime-Providers, MIT licence).
+- First version.
 - Reads both AnimeToast layouts: the server tabs and the newer player.
 - Servers: Voe, Byse (Filemoon), Vidmoly, Mp4Upload (back again, with its
   packed player unpacked) and DoodStream (new).

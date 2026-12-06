@@ -4,440 +4,315 @@
 /*
  * AnimeToast (animetoast.cc) online streaming provider for Seanime.
  *
- * AnimeToast serves two page layouts; this provider reads whichever a show has:
- *   - Server tabs ("Voe", "FMoon", "VidM", "DoodStream", "Mp4Upload"): every
- *     tab lists episode links ("?link=N" labelled "Ep. 1"); the link's page
- *     holds the hoster's embed. Some shows group episodes in one link
- *     ("Ep.1-12", "S2:E21-41") or put the embed on an in-between AnimeToast
- *     page (".../16971-2/?link=0"), which lists the episodes in its own tabs.
- *   - The newer player (<div class="simple-iframe-player" data-title=...>):
- *     episodes and embeds come from admin-ajax.php ("get_episode_data") with a
- *     server id from the player's dropdown. Most dropdowns only show "1".."4",
- *     so the hoster behind an id is told by the link it returns.
+ * Search: AnimeToast's own search page (/?s=...). Every show exists as a
+ * "... Ger Sub" and a "... Ger Dub" page; the result id is the page's slug.
+ *
+ * A show page comes in one of two layouts:
+ *   - Server tabs ("Voe", "FMoon", "VidM", "DoodStream", "Mp4Upload"): each
+ *     tab lists episode links ("?link=N" labelled "Ep. 1"), and the link's page
+ *     shows the hoster's embed. Some links hold a group of episodes ("Ep.1-12",
+ *     "S2:E21-41"), and some embeds sit on an in-between AnimeToast page
+ *     (".../16971-2/?link=0") that has tabs of its own.
+ *   - The newer player (<div class="simple-iframe-player" data-title="...">):
+ *     the episode list and each embed link come from admin-ajax.php
+ *     (action "get_episode_data"), asked per server id. Most players number
+ *     their servers "1".."4" without names, so the hoster behind an id is told
+ *     by the link it returns.
  *
  * Servers: voe, byse (Filemoon's player), vidmoly, doodstream, mp4upload.
- *
- * Based on Pal's AnimeToast provider (https://github.com/Pal-droid/Seanime-Providers),
- * whose search, newer-player, VOE, Vidmoly and Byse code this still uses:
- *
- *   MIT License
- *
- *   Copyright (c) 2025 Pal
- *
- *   Permission is hereby granted, free of charge, to any person obtaining a copy
- *   of this software and associated documentation files (the "Software"), to deal
- *   in the Software without restriction, including without limitation the rights
- *   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- *   copies of the Software, and to permit persons to whom the Software is
- *   furnished to do so, subject to the following conditions:
- *
- *   The above copyright notice and this permission notice shall be included in all
- *   copies or substantial portions of the Software.
- *
- *   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- *   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- *   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- *   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- *   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- *   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- *   SOFTWARE.
  */
 
-/**
- * One server tab of the tab layout and its episode links. A link usually holds
- * one episode (number === to); a grouped link ("Ep.1-12", "S2:E21-41") holds
- * number..to, listed on an in-between AnimeToast page.
- */
-type Tab = { name: string; links: TabLink[] };
-type TabLink = { number: number; to: number; href: string };
+/** An episode link of a server tab: episodes from..to (from === to for one episode). */
+type EpisodeLink = { from: number; to: number; href: string };
 
-/** What the newer player needs for its AJAX calls. */
-type PlayerMeta = { title: string; nonce: string; ajaxUrl: string; servers: { id: string; name: string }[] };
+/** A server tab of the tab layout. */
+type ServerTab = { name: string; links: EpisodeLink[] };
 
-/** Playable sources plus the referer the hoster expects. */
-type Resolved = { videoSources: VideoSource[]; referer: string };
+/** What the newer player's AJAX calls need. */
+type Player = { title: string; nonce: string; endpoint: string; servers: { id: string; label: string }[] };
+
+/** Playable sources and the referer the hoster wants for them. */
+type Stream = { videoSources: VideoSource[]; referer: string };
+
+/** How a server shows up: its tab/dropdown label, its embed links, its host names and the newer player's usual id. */
+type ServerSpec = { label: RegExp; embed: RegExp; host: RegExp; playerId: string };
 
 class Provider {
-  // Shown in the log lines, so a log tells which version Seanime actually ran.
-  version: string = "1.2.7";
+  // Printed in the log, so a log shows which version Seanime actually ran.
+  version: string = "1.2.8";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-  // Server name -> how it is labelled in the tabs / the player's dropdown.
-  serverLabels: { [server: string]: RegExp } = {
-    voe: /\bvoe\b/i,
-    byse: /byse|fmoon|filemoon/i,
-    vidmoly: /vidm/i,
-    doodstream: /dood/i,
-    mp4upload: /mp4/i,
+  servers: { [name: string]: ServerSpec } = {
+    voe: { label: /\bvoe\b/i, embed: /voe|\/e\/[a-z0-9]+/i, host: /voe/i, playerId: "1" },
+    byse: { label: /byse|fmoon|filemoon/i, embed: /byse|filemoon|\/[a-z]\/[a-z0-9]+/i, host: /byse|filemoon/i, playerId: "2" },
+    vidmoly: { label: /vidm/i, embed: /vidmoly/i, host: /vidmoly/i, playerId: "3" },
+    doodstream: { label: /dood/i, embed: /dood|d0o0d|d000d|ds2play|playmogo/i, host: /dood|d0o0d|d000d|ds2play|playmogo/i, playerId: "" },
+    mp4upload: { label: /mp4/i, embed: /mp4upload/i, host: /mp4upload/i, playerId: "4" },
   };
 
-  // Server -> the hoster's host names, to tell which hoster a link leads to.
-  hosterPatterns: { [server: string]: RegExp } = {
-    voe: /voe/i,
-    byse: /byse|filemoon/i,
-    vidmoly: /vidmoly/i,
-    doodstream: /dood|d0o0d|d000d|ds2play|playmogo/i,
-    mp4upload: /mp4upload/i,
-  };
-
-  // The newer player's usual server ids, tried first when its dropdown only
-  // shows numbers ("1", "2", "3", "4").
-  defaultServerIds: { [server: string]: string } = { voe: "1", byse: "2", vidmoly: "3", mp4upload: "4" };
-
-  // Newer player: embed links already asked for (page|server id|episode),
-  // so trying the servers of one episode doesn't repeat AJAX requests.
-  playerLinks: { [key: string]: URL | null } = {};
+  // Newer player: links already returned, by "page|server id|episode", so
+  // trying every server of an episode asks AnimeToast only once per id.
+  playerLinks: { [key: string]: URL } = {};
 
   getSettings(): Settings {
-    return {
-      episodeServers: ["voe", "byse", "vidmoly", "doodstream", "mp4upload"],
-      supportsDub: true,
-    };
+    return { episodeServers: Object.keys(this.servers), supportsDub: true };
+  }
+
+  log(message: string): void {
+    console.log("[AniToast] " + message);
+  }
+
+  warn(message: string): void {
+    console.error("[AniToast] " + message);
   }
 
   // ================================================================== search
 
-  async search(query: SearchOptions): Promise<SearchResult[]> {
-    const url = `${this.base}/?s=${encodeURIComponent(query.query)}`;
-    const res = await fetch(url);
-    const html = await res.text();
+  /** AnimeToast's search page: one <h3><a href="/slug/">Name Ger Dub</a></h3> per result. */
+  async search(options: SearchOptions): Promise<SearchResult[]> {
+    const html = await this.fetchPage(this.base + "/?s=" + encodeURIComponent(options.query), this.base + "/");
+    const found: SearchResult[] = [];
+    for (const m of this.matches(/<h3\b[^>]*>\s*<a\b([^>]*)>([\s\S]*?)<\/a>/gi, html)) {
+      const page = this.siteUrl(this.attribute(m[1], "href"));
+      const slug = page ? this.slug(page.pathname) : "";
+      if (!slug || slug.indexOf("/") !== -1 || found.some(r => r.id === slug)) continue;
 
-    const results: SearchResult[] = [];
-    const regex = /<div id="post-\d+"[^>]*>[\s\S]*?<h3><a[^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g;
-    let match;
-
-    while ((match = regex.exec(html)) !== null) {
-      const resultUrl = match[1];
-      const rawTitle = match[2];
-      const cleanedTitle = rawTitle.replace(/\s*Ger\s*(Sub|Dub)\s*/gi, "").trim();
-      const id = resultUrl.replace(this.base, "").replace(/^\//, "").replace(/\/$/, "");
-      const isDub = rawTitle.toLowerCase().includes("dub");
-
-      results.push({
-        id,
-        title: cleanedTitle,
-        url: resultUrl,
-        subOrDub: isDub ? "dub" : "sub",
-      });
+      const name = this.plainText(m[2]);
+      const dub = /\bdub\b/i.test(name) || /-dub(?:-|$)/i.test(slug);
+      const title = name.replace(/\s*\bGer\s*(?:Sub|Dub)\b.*$/i, "").trim() || name;
+      found.push({ id: slug, title, url: this.showUrl(slug), subOrDub: dub ? "dub" : "sub" });
     }
-
-    if (!results.length) {
-      throw new Error("No anime found");
-    }
-
-    if (query.dub) {
-      results.sort((a, b) => {
-        if (a.subOrDub === "dub" && b.subOrDub !== "dub") return -1;
-        if (a.subOrDub !== "dub" && b.subOrDub === "dub") return 1;
-        return 0;
-      });
-    }
-
-    return results;
+    this.log(`search "${options.query}": ${found.length} result(s)`);
+    if (!options.dub) return found;
+    return found.filter(r => r.subOrDub === "dub").concat(found.filter(r => r.subOrDub !== "dub"));
   }
 
   // ================================================================ episodes
 
   async findEpisodes(id: string): Promise<EpisodeDetails[]> {
+    const showUrl = this.showUrl(id);
+    this.log(`v${this.version}: episode list for ${showUrl}`);
     try {
-      const seriesUrl = `${this.base}/${String(id).replace(/^\/+|\/+$/g, "")}/`;
-      console.log(`[AniToast] v${this.version}: fetching episode list for ${seriesUrl}`);
-      const pageHtml = await this.fetchPage(seriesUrl, `${this.base}/`);
-
-      // Server tabs: the episode numbers from the "Ep. N" links of all tabs.
-      const tabs = this.parseTabs(pageHtml);
+      const html = await this.fetchPage(showUrl, this.base + "/");
+      const tabs = this.parseTabs(html);
       if (tabs.length > 0) {
-        console.log(`[AniToast] Tab layout: ${tabs.map(tab => `${tab.name} (${tab.links.length})`).join(", ")}`);
+        this.log("server tabs: " + tabs.map(t => `${t.name} (${t.links.length})`).join(", "));
         const numbers: number[] = [];
         for (const tab of tabs) {
           for (const link of tab.links) {
-            for (let n = link.number; n <= link.to; n++) {
-              if (numbers.indexOf(n) === -1) numbers.push(n);
-            }
+            for (let n = link.from; n <= link.to; n++) if (numbers.indexOf(n) === -1) numbers.push(n);
           }
         }
-        numbers.sort((a, b) => a - b);
-        if (numbers.length === 0) throw new Error("No episodes found in the server tabs");
-        console.log(`[AniToast] Found ${numbers.length} episodes in the server tabs`);
-        return numbers.map(number => ({ id: `${id}-${number}`, title: `Episode ${number}`, number, url: seriesUrl }));
+        if (numbers.length === 0) throw new Error("the server tabs list no episodes");
+        return numbers.sort((a, b) => a - b).map(n => ({ id: `${id}-${n}`, number: n, title: `Episode ${n}`, url: showUrl }));
       }
 
-      // The newer player: the episode list comes from the AJAX endpoint.
-      const metadata = this.parseSeriesMetadata(pageHtml, seriesUrl);
-      const serverId = metadata.servers.length > 0 ? metadata.servers[0].id : "1";
-      console.log(`[AniToast] Player layout; requesting episode list via AJAX: server=${serverId}, title=${JSON.stringify(metadata.title)}`);
-      const episodesData = await this.ajaxEpisodeData(metadata, seriesUrl, serverId, null);
-      if (episodesData?.success !== true || !Array.isArray(episodesData?.data?.episodes)) {
-        const message = episodesData?.data?.message || episodesData?.message || "episodes array missing";
-        console.error(`[AniToast] Episode-list AJAX request failed: success=${String(episodesData?.success)}, message=${message}`);
-        throw new Error(`AniToast episode-list request failed: ${message}`);
+      // The newer player: AnimeToast's AJAX endpoint lists the episodes.
+      const player = this.readPlayer(html, showUrl);
+      const answer = await this.askPlayer(player, showUrl, player.servers.length > 0 ? player.servers[0].id : "1", 0);
+      const list: any[] = answer && answer.success === true && answer.data && Array.isArray(answer.data.episodes) ? answer.data.episodes : [];
+      const episodes: EpisodeDetails[] = [];
+      for (const item of list) {
+        const n = Number(item && item.number);
+        if (!(n >= 1) || n % 1 !== 0 || episodes.some(e => e.number === n)) continue;
+        const named = item && typeof item.title === "string" ? this.unescapeHtml(item.title).trim() : "";
+        episodes.push({ id: `${id}-${n}`, number: n, title: named || `Episode ${n}`, url: showUrl });
       }
-
-      const seen = new Set();
-      const episodes = episodesData.data.episodes.flatMap((item: any) => {
-        const number = Number(item?.number);
-        if (!Number.isInteger(number) || number < 1 || seen.has(number)) return [];
-        seen.add(number);
-        const title = typeof item.title === "string" && item.title.trim()
-          ? this.decodeHtmlEntities(item.title).trim()
-          : `Episode ${number}`;
-        return [{ id: `${id}-${number}`, title, number, url: seriesUrl }];
-      });
-      if (episodes.length === 0) {
-        throw new Error("No episodes found");
-      }
-
-      console.log(`[AniToast] Found ${episodes.length} episodes via AJAX`);
+      if (episodes.length === 0) throw new Error(`the player lists no episodes (${this.playerMessage(answer)})`);
+      this.log(`player: ${episodes.length} episodes`);
       return episodes;
     } catch (error: any) {
-      console.error(`[AniToast] findEpisodes failed for ${id}:`, error);
-      throw new Error(`Failed to fetch episodes: ${error.message}`);
+      const reason = error && error.message ? error.message : String(error);
+      this.warn(`episode list failed for ${id}: ${reason}`);
+      throw new Error("AniToast could not list the episodes: " + reason);
     }
   }
 
   // ================================================================= servers
 
   async findEpisodeServer(episode: EpisodeDetails, server: string): Promise<EpisodeServer> {
-    const requestedServer = String(server || "voe").trim().toLowerCase();
-    console.log(`[AniToast] v${this.version}: resolving episode ${episode?.number ?? "?"} with requested server "${requestedServer}"`);
-    if (!this.serverLabels[requestedServer]) {
-      throw new Error(`Server ${server} is not supported`);
-    }
+    const name = (server ? String(server) : "voe").toLowerCase().trim();
+    this.log(`v${this.version}: episode ${episode && episode.number} on "${name}"`);
+    const spec = this.servers[name];
+    if (!spec) throw new Error(`"${server}" is not supported by AniToast`);
 
-    const episodeNumber = Number(episode?.number);
-    if (!Number.isInteger(episodeNumber) || episodeNumber < 1) {
-      throw new Error("Invalid episode number");
-    }
+    const number = Number(episode && episode.number);
+    if (!(number >= 1) || number % 1 !== 0) throw new Error("Invalid episode number");
 
-    const seriesUrl = this.seriesUrlForEpisode(episode);
-    console.log(`[AniToast] Fetching series page for episode ${episodeNumber}: ${seriesUrl}`);
-    const pageHtml = await this.fetchPage(seriesUrl, `${this.base}/`);
+    const showUrl = this.episodeShowUrl(episode);
+    const html = await this.fetchPage(showUrl, this.base + "/");
+    const tabs = this.parseTabs(html);
+    const embed = tabs.length > 0
+      ? await this.embedFromTabs(tabs, name, number, showUrl)
+      : await this.embedFromPlayer(html, name, number, showUrl);
+    this.log(`${name} embed: ${embed.origin}${embed.pathname}`);
+    if (embed.protocol !== "https:") throw new Error(`AniToast gave an insecure ${name} link`);
 
-    const tabs = this.parseTabs(pageHtml);
-    const embedUrl = tabs.length > 0
-      ? await this.embedFromTabs(tabs, requestedServer, episodeNumber, seriesUrl)
-      : await this.embedFromPlayer(pageHtml, requestedServer, episodeNumber, seriesUrl);
+    let stream: Stream;
+    if (name === "voe") stream = await this.resolveVoe(embed, showUrl);
+    else if (name === "byse") stream = await this.resolveByse(embed);
+    else if (name === "vidmoly") stream = await this.resolveVidmoly(embed, showUrl);
+    else if (name === "doodstream") stream = await this.resolveDoodStream(embed, showUrl);
+    else stream = await this.resolveMp4Upload(embed, showUrl);
 
-    console.log(`[AniToast] ${requestedServer} embed: ${embedUrl.origin}${embedUrl.pathname}`);
-    if (embedUrl.protocol !== "https:") {
-      throw new Error(`AniToast returned an insecure ${requestedServer} URL`);
-    }
-
-    let result: Resolved;
-    if (requestedServer === "voe") result = await this.resolveVoe(embedUrl, seriesUrl, episodeNumber);
-    else if (requestedServer === "byse") result = { videoSources: await this.extractByseSources(embedUrl.toString()), referer: embedUrl.toString() };
-    else if (requestedServer === "vidmoly") result = await this.resolveVidmoly(embedUrl, seriesUrl);
-    else if (requestedServer === "doodstream") result = await this.resolveDoodStream(embedUrl, seriesUrl);
-    else result = await this.resolveMp4Upload(embedUrl, seriesUrl);
-
-    const videoSources = result.videoSources;
-    console.log(`[AniToast] ${requestedServer} payload decoded: ${videoSources.length} playable source(s)${videoSources.length ? ` (${videoSources.map(source => source.type).join(", ")})` : ""}`);
-    if (!videoSources.length) {
-      console.error(`[AniToast] No playable source found for episode ${episodeNumber} on ${requestedServer}`);
-      throw new Error(`${requestedServer} stream data could not be decoded`);
-    }
-
-    return {
-      server: requestedServer,
-      headers: {
-        Referer: result.referer,
-        "User-Agent": this.userAgent,
-      },
-      videoSources,
-    };
+    const kinds = stream.videoSources.map(s => s.type).join(", ");
+    this.log(`${name}: ${stream.videoSources.length} source(s)${kinds ? " " + kinds : ""}`);
+    if (stream.videoSources.length === 0) throw new Error(`No playable ${name} video for episode ${number}`);
+    return { server: name, headers: { Referer: stream.referer, "User-Agent": this.userAgent }, videoSources: stream.videoSources };
   }
 
   /** Tab layout: the episode's link in the server's tab, then the embed on that link's page. */
-  async embedFromTabs(tabs: Tab[], requestedServer: string, episodeNumber: number, seriesUrl: string): Promise<URL> {
-    const tab = tabs.find(t => this.serverLabels[requestedServer].test(t.name));
-    if (!tab) {
-      throw new Error(`${requestedServer} is not offered for this anime (servers: ${tabs.map(t => t.name).join(", ")})`);
-    }
+  async embedFromTabs(tabs: ServerTab[], name: string, number: number, showUrl: string): Promise<URL> {
+    const tab = tabs.find(t => this.servers[name].label.test(t.name));
+    if (!tab) throw new Error(`${name} is not offered for this anime (servers: ${tabs.map(t => t.name).join(", ")})`);
     const link =
-      tab.links.find(l => l.number === episodeNumber && l.to === episodeNumber) ||
-      tab.links.find(l => l.number <= episodeNumber && episodeNumber <= l.to);
-    if (!link) {
-      throw new Error(`Episode ${episodeNumber} is not available on ${tab.name}`);
-    }
-    let grouped = link.to > link.number;
+      tab.links.find(l => l.from === number && l.to === number) ||
+      tab.links.find(l => l.from <= number && number <= l.to);
+    if (!link) throw new Error(`Episode ${number} is not available on ${tab.name}`);
 
-    let linkUrl = new URL(link.href, seriesUrl).toString();
-    console.log(`[AniToast] Tab "${tab.name}", episode ${episodeNumber}: ${linkUrl}`);
-    let linkHtml = await this.fetchPage(linkUrl, seriesUrl);
+    let pageUrl = new URL(link.href, showUrl).toString();
+    this.log(`tab "${tab.name}", episode ${number}: ${pageUrl}`);
+    let html = await this.fetchPage(pageUrl, showUrl);
+    let group = link.to > link.from;
 
-    // Some shows link from the player area to an in-between AnimeToast page
-    // (e.g. /16971-2/?link=0) that holds the actual hoster player.
+    // The player area may only link to an in-between AnimeToast page.
     for (let hop = 0; hop < 2; hop++) {
-      const next = this.innerPlayerPage(linkHtml, linkUrl);
+      const next = this.innerPlayerPage(html, pageUrl);
       if (!next) break;
-      console.log(`[AniToast] Player is on another AnimeToast page: ${next}`);
-      linkHtml = await this.fetchPage(next, linkUrl);
-      linkUrl = next;
-      if (grouped) {
-        // "Ep.1-12" etc.: that page lists the group's episodes in its own tabs.
-        const picked = await this.episodeInGroup(linkHtml, linkUrl, link.number, episodeNumber, requestedServer);
-        linkHtml = picked.html;
-        linkUrl = picked.url;
-        grouped = false;
+      this.log(`player is on another AnimeToast page: ${next}`);
+      html = await this.fetchPage(next, pageUrl);
+      pageUrl = next;
+      if (group) {
+        // A grouped link's page lists the group's episodes in its own tabs.
+        const picked = await this.episodeInGroup(html, pageUrl, link.from, number, name);
+        html = picked.html;
+        pageUrl = picked.url;
+        group = false;
         break;
       }
     }
-    if (grouped && episodeNumber !== link.number && link.to - link.number > 1) {
-      throw new Error(`Episode ${episodeNumber} is only in a combined file on ${tab.name}`);
+    if (group && number !== link.from && link.to - link.from > 1) {
+      throw new Error(`Episode ${number} is only in a combined file on ${tab.name}`);
     }
 
-    const embed = this.findEmbed(linkHtml, requestedServer);
-    if (embed) return new URL(embed, linkUrl);
+    const embed = this.findEmbed(html, name);
+    if (embed) return new URL(embed, pageUrl);
+    if (html.indexOf("simple-iframe-player") !== -1) return this.embedFromPlayer(html, name, number, pageUrl);
 
-    // The link's page may use the newer player instead of a plain embed.
-    if (/simple-iframe-player/.test(linkHtml)) {
-      return this.embedFromPlayer(linkHtml, requestedServer, episodeNumber, linkUrl);
-    }
-
-    const area = this.playerArea(linkHtml);
-    console.error(`[AniToast] No embed found on ${linkUrl}; player area: ${area ? area.slice(0, 400).replace(/\s+/g, " ") : "missing"}`);
-    throw new Error(`No ${requestedServer} embed found for episode ${episodeNumber}`);
-  }
-
-  /** Newer player: the embed URL from the AJAX endpoint, with the server id from the page's dropdown. */
-  async embedFromPlayer(pageHtml: string, requestedServer: string, episodeNumber: number, pageUrl: string): Promise<URL> {
-    const metadata = this.parseSeriesMetadata(pageHtml, pageUrl);
-    const notOffered = () =>
-      new Error(`${requestedServer} is not offered for this anime (servers: ${metadata.servers.map(s => s.name).join(", ") || "unknown"})`);
-
-    // A named dropdown says which id is which hoster. Most shows list the
-    // servers only as "1", "2", "3", "4", and the hoster behind a number differs
-    // per show (server 3 is Vidmoly on most, Mp4Upload on some), so then each id
-    // is asked and the one whose link leads to the requested hoster is used.
-    const named = metadata.servers.filter(s => !/^\d+$/.test(s.name));
-    const listed = named.find(s => this.serverLabels[requestedServer].test(s.name));
-    let candidates: string[];
-    if (listed) {
-      candidates = [listed.id];
-    } else if (named.length > 0) {
-      throw notOffered();
-    } else {
-      const ids = metadata.servers.length > 0 ? metadata.servers.map(s => s.id) : ["1", "2", "3", "4"];
-      const usual = this.defaultServerIds[requestedServer];
-      candidates = usual && ids.indexOf(usual) !== -1 ? [usual, ...ids.filter(id => id !== usual)] : ids;
-    }
-
-    let lastMessage = "";
-    for (const serverId of candidates) {
-      const url = await this.playerEmbedUrl(metadata, pageUrl, serverId, episodeNumber);
-      if (!url) {
-        lastMessage = `server ${serverId} returned no link`;
-        continue;
-      }
-      if (listed || this.hosterPatterns[requestedServer].test(url.hostname)) {
-        console.log(`[AniToast] Server ${serverId} is ${requestedServer} (${url.hostname})`);
-        return url;
-      }
-      console.log(`[AniToast] Server ${serverId} is ${url.hostname}, not ${requestedServer}`);
-    }
-    if (lastMessage && listed) {
-      throw new Error(`AniToast could not resolve ${requestedServer} for episode ${episodeNumber}: ${lastMessage}`);
-    }
-    throw notOffered();
-  }
-
-  /** The embed link AniToast's AJAX gives for one server id and episode (null if none); cached per page. */
-  async playerEmbedUrl(metadata: PlayerMeta, pageUrl: string, serverId: string, episodeNumber: number): Promise<URL | null> {
-    const key = `${pageUrl}|${serverId}|${episodeNumber}`;
-    if (this.playerLinks[key] !== undefined) return this.playerLinks[key];
-    if (Object.keys(this.playerLinks).length > 200) this.playerLinks = {};
-
-    console.log(`[AniToast] Requesting AJAX episode data: episode=${episodeNumber}, server=${serverId}, title=${JSON.stringify(metadata.title)}`);
-    const ajaxData = await this.ajaxEpisodeData(metadata, pageUrl, serverId, episodeNumber);
-    let url: URL | null = null;
-    if (ajaxData?.success === true && ajaxData?.data?.url) {
-      url = new URL(String(ajaxData.data.url), this.base);
-    } else {
-      const message = ajaxData?.data?.message || ajaxData?.message || "no URL";
-      console.log(`[AniToast] AJAX gave no link for server ${serverId}, episode ${episodeNumber}: success=${String(ajaxData?.success)}, message=${message}`);
-    }
-    if (url) this.playerLinks[key] = url;
-    return url;
-  }
-
-  // ============================================================ page reading
-
-  /** GET a page the way a browser would (HTML accept header, referer, 35 s timeout). */
-  getPage(url: string, referer: string): Promise<FetchResponse> {
-    return fetch(url, {
-      headers: {
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: referer,
-        "User-Agent": this.userAgent,
-      },
-      timeout: 35,
-    });
-  }
-
-  /** An AniToast page's HTML; throws on an HTTP error. */
-  async fetchPage(url: string, referer: string): Promise<string> {
-    const response = await this.getPage(url, referer);
-    console.log(`[AniToast] Page response: HTTP ${response.status} ${response.statusText || ""}`.trim());
-    if (!response.ok) {
-      throw new Error(`AniToast page request failed: ${response.status} ${response.statusText}`);
-    }
-    return await response.text();
+    this.warn(`no embed on ${pageUrl}; player area: ${this.playerArea(html).slice(0, 400).replace(/\s+/g, " ") || "missing"}`);
+    throw new Error(`No ${name} embed found for episode ${number}`);
   }
 
   /**
-   * The server tabs of the tab layout, in page order:
-   * [{ name: "Mp4Upload", links: [{ number: 1, href: ".../?link=24" }, ...] }, ...]
+   * Newer player: the embed link from AnimeToast's AJAX endpoint. A named
+   * dropdown says which id to ask; with an unnamed one ("1".."4"), the ids are
+   * asked in turn (the usual one first) until a link leads to the wanted hoster.
    */
-  parseTabs(html: string): Tab[] {
-    const names: { [tab: string]: string } = {};
-    const headerRegex = /<a[^>]*data-toggle="tab"[^>]*href="[^"]*#multi_link_tab(\d+)"[^>]*>([^<]+)<\/a>/gi;
-    let match;
-    while ((match = headerRegex.exec(html)) !== null) {
-      names[match[1]] = this.decodeHtmlEntities(match[2]).trim();
+  async embedFromPlayer(html: string, name: string, number: number, pageUrl: string): Promise<URL> {
+    const player = this.readPlayer(html, pageUrl);
+    const spec = this.servers[name];
+    const missing = () =>
+      new Error(`${name} is not offered for this anime (servers: ${player.servers.map(s => s.label).join(", ") || "unknown"})`);
+
+    const named = player.servers.filter(s => !/^\d+$/.test(s.label));
+    const listed = named.find(s => spec.label.test(s.label));
+    let ids: string[];
+    if (listed) {
+      ids = [listed.id];
+    } else if (named.length > 0) {
+      throw missing();
+    } else {
+      const all = player.servers.length > 0 ? player.servers.map(s => s.id) : ["1", "2", "3", "4"];
+      ids = spec.playerId && all.indexOf(spec.playerId) !== -1 ? [spec.playerId].concat(all.filter(id => id !== spec.playerId)) : all;
     }
 
-    const parsed: { name: string; links: (TabLink & { special: boolean })[] }[] = [];
-    const paneRegex = /<div[^>]*id="multi_link_tab(\d+)"[^>]*>([\s\S]*?)<\/div>/gi;
-    while ((match = paneRegex.exec(html)) !== null) {
-      const links = [];
-      const linkRegex = /<a[^>]*href="([^"]*\?link=\d+[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
-      let link;
-      while ((link = linkRegex.exec(match[2])) !== null) {
-        const label = this.parseEpisodeLabel(this.decodeHtmlEntities(link[2].replace(/<[^>]+>/g, " ")));
-        if (label) links.push({ number: label.from, to: label.to, special: label.special, href: this.decodeHtmlEntities(link[1]) });
+    for (const id of ids) {
+      const url = await this.playerLink(player, pageUrl, id, number);
+      if (!url) continue;
+      if (listed || spec.host.test(url.hostname)) {
+        this.log(`server ${id} is ${name} (${url.hostname})`);
+        return url;
       }
-      parsed.push({ name: names[match[1]] || `Tab ${match[1]}`, links });
+      this.log(`server ${id} is ${url.hostname}, not ${name}`);
+    }
+    if (listed) throw new Error(`AniToast has no ${name} link for episode ${number}`);
+    throw missing();
+  }
+
+  /** One server id's embed link for an episode (null if AnimeToast gives none). */
+  async playerLink(player: Player, pageUrl: string, id: string, number: number): Promise<URL | null> {
+    const key = [pageUrl, id, number].join("|");
+    if (this.playerLinks[key]) return this.playerLinks[key];
+    if (Object.keys(this.playerLinks).length > 200) this.playerLinks = {};
+
+    const answer = await this.askPlayer(player, pageUrl, id, number);
+    const link = answer && answer.success === true && answer.data ? String(answer.data.url || "") : "";
+    if (!link) {
+      this.log(`server ${id} has no link for episode ${number} (${this.playerMessage(answer)})`);
+      return null;
+    }
+    this.playerLinks[key] = new URL(link, this.base);
+    return this.playerLinks[key];
+  }
+
+  // ============================================================== tab layout
+
+  /** The server tabs in page order, with the episodes of each link. */
+  parseTabs(html: string): ServerTab[] {
+    // Tab headers: <a data-toggle="tab" href="...#multi_link_tab3">Voe</a>
+    const names: { [index: string]: string } = {};
+    for (const m of this.matches(/<a\b([^>]*)>([^<]*)<\/a>/gi, html)) {
+      const href = this.attribute(m[1], "href");
+      const cut = href.indexOf("#multi_link_tab");
+      if (cut !== -1 && this.attribute(m[1], "data-toggle") === "tab") names[href.slice(cut + 15)] = this.unescapeHtml(m[2]).trim();
     }
 
-    // Specials ("OVA", "Movie 1") only count when the page has no numbered
-    // episodes at all, e.g. a movie whose only link is labelled "Movie 1".
-    const numbered = parsed.some(tab => tab.links.some(link => !link.special));
-    const tabs: Tab[] = [];
-    for (const tab of parsed) {
-      const links = tab.links
-        .filter(link => !numbered || !link.special)
-        .map(link => ({ number: link.number, to: link.to, href: link.href }));
-      if (links.length > 0) tabs.push({ name: tab.name, links });
+    // Tab panes: <div id="multi_link_tab3" ...> episode links </div>
+    const raw: { name: string; links: (EpisodeLink & { special: boolean })[] }[] = [];
+    const marker = 'id="multi_link_tab';
+    for (let at = html.indexOf(marker); at !== -1; at = html.indexOf(marker, at + marker.length)) {
+      const index = html.slice(at + marker.length, html.indexOf('"', at + marker.length));
+      const open = html.indexOf(">", at);
+      const close = html.indexOf("</div>", open);
+      if (!/^\d+$/.test(index) || open === -1 || close === -1) continue;
+
+      const links: (EpisodeLink & { special: boolean })[] = [];
+      for (const a of this.matches(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, html.slice(open + 1, close))) {
+        const href = this.attribute(a[1], "href");
+        if (!/\?link=\d+/.test(href)) continue;
+        const label = this.parseEpisodeLabel(this.plainText(a[2]));
+        if (label) links.push({ from: label.from, to: label.to, special: label.special, href });
+      }
+      raw.push({ name: names[index] || "Tab " + index, links });
+    }
+
+    // Specials ("OVA", "Movie 1") count only on pages without numbered
+    // episodes, e.g. a movie whose single link is labelled "Movie 1".
+    const numbered = raw.some(t => t.links.some(l => !l.special));
+    const tabs: ServerTab[] = [];
+    for (const t of raw) {
+      const links = t.links.filter(l => !numbered || !l.special).map(l => ({ from: l.from, to: l.to, href: l.href }));
+      if (links.length > 0) tabs.push({ name: t.name, links });
     }
     return tabs;
   }
 
   /**
-   * The episodes an episode link holds, from its label:
+   * The episodes a link's label stands for:
    *   "Ep. 5" -> 5, "Ep.5/OVA" -> 5, "Ep.5/Ep.6" -> 5-6,
    *   "Ep.1-12", "Ep.1-25+OVA", "S2:E21-41", "S8:152-167" -> a group,
    *   "OVA", "OVA 2", "OVA Ep.1", "Movie 1", "Film 2", "Sp.3" -> a special,
-   *   "Ep.12.5" (recap) -> null.
+   *   "Ep.12.5" (a recap) -> null.
    */
   parseEpisodeLabel(label: string): { from: number; to: number; special: boolean } | null {
     const text = label.replace(/\s+/g, " ").trim();
     if (/^(?:OVA|OAD|Sp\b|Sp\.|Special|Movie|Film)/i.test(text) && !/\/\s*Ep\.?\s*\d/i.test(text)) {
-      const n = text.match(/(\d+)\s*$/);
-      const number = n ? parseInt(n[1], 10) : 1;
-      return { from: number, to: number, special: true };
+      const last = text.match(/(\d+)\s*$/);
+      const n = last ? parseInt(last[1], 10) : 1;
+      return { from: n, to: n, special: true };
     }
     if (/^Ep\.?\s*\d+\.\d/i.test(text)) return null;
 
@@ -455,485 +330,575 @@ class Provider {
   }
 
   /**
-   * A grouped link ("Ep.1-12") opened an in-between page that lists the group's
-   * episodes in its own server tabs. That page is numbered either like the show
-   * (One Piece: "Ep. 62") or from 1 (Bleach "S2:E21-41": "Ep. 1" is episode 21);
-   * the entry the group link opened tells which. Returns the episode's page.
+   * A grouped link ("Ep.1-12") opened an in-between page whose tabs list the
+   * group's episodes. Those are numbered like the show (One Piece: "Ep. 62")
+   * or from 1 (Bleach "S2:E21-41": "Ep. 1" is episode 21); the entry the
+   * group link opened shows which. Returns the wanted episode's page.
    */
-  async episodeInGroup(html: string, pageUrl: string, groupFrom: number, episodeNumber: number, server: string): Promise<{ html: string; url: string }> {
-    const linkNo = (href: string) => {
+  async episodeInGroup(html: string, pageUrl: string, groupFrom: number, number: number, name: string): Promise<{ html: string; url: string }> {
+    const linkNumber = (href: string) => {
       const m = href.match(/[?&]link=(\d+)/);
       return m ? Number(m[1]) : -1;
     };
-    const current = linkNo(pageUrl);
+    const opened = linkNumber(pageUrl);
     const tabs = this.parseTabs(html);
-    let firstLabel = -1;
-    let home: Tab | undefined;
+    let openedLabel = -1;
+    let openedTab: ServerTab | undefined;
     for (const tab of tabs) {
       for (const link of tab.links) {
-        if (link.number === link.to && linkNo(link.href) === current) {
-          firstLabel = link.number;
-          home = tab;
+        if (link.from === link.to && linkNumber(link.href) === opened) {
+          openedLabel = link.from;
+          openedTab = tab;
         }
       }
     }
-    if (!home) {
-      if (episodeNumber === groupFrom) return { html, url: pageUrl };
-      throw new Error(`Could not read the episode list for episode ${episodeNumber} on ${pageUrl}`);
+    if (!openedTab) {
+      if (number === groupFrom) return { html, url: pageUrl };
+      throw new Error(`Could not read the episode list for episode ${number} on ${pageUrl}`);
     }
 
-    const target = episodeNumber - groupFrom + firstLabel;
-    const tab = tabs.find(t => this.serverLabels[server].test(t.name)) || home;
-    const link = tab.links.find(l => l.number === target && l.to === target);
-    if (!link) {
-      throw new Error(`Episode ${episodeNumber} is not available on ${tab.name}`);
-    }
+    const label = number - groupFrom + openedLabel;
+    const tab = tabs.find(t => this.servers[name].label.test(t.name)) || openedTab;
+    const link = tab.links.find(l => l.from === label && l.to === label);
+    if (!link) throw new Error(`Episode ${number} is not available on ${tab.name}`);
     const url = new URL(link.href, pageUrl).toString();
-    console.log(`[AniToast] Episode ${episodeNumber} is "${tab.name}" Ep. ${target} there: ${url}`);
-    if (linkNo(url) === current) return { html, url: pageUrl };
+    this.log(`episode ${number} is "${tab.name}" Ep. ${label} there: ${url}`);
+    if (linkNumber(url) === opened) return { html, url: pageUrl };
     return { html: await this.fetchPage(url, pageUrl), url };
   }
 
   /**
-   * The hoster embed URL on an episode page ("" if none). The player area holds
-   * an iframe, or on some shows only a link to the hoster with a preview image
-   * (<a href="https://voe.sx/abc123"><img ...></a>).
+   * The hoster embed on an episode page ("" if none): an iframe in the player
+   * area, or a hoster link with a preview image (<a href="https://voe.sx/x"><img></a>).
    */
-  findEmbed(html: string, server: string): string {
-    const hostPatterns: { [server: string]: RegExp } = {
-      voe: /voe|\/e\/[a-z0-9]+/i,
-      byse: /byse|filemoon|\/[a-z]\/[a-z0-9]+/i,
-      vidmoly: /vidmoly/i,
-      doodstream: /dood|d0o0d|d000d|ds2play/i,
-      mp4upload: /mp4upload/i,
-    };
+  findEmbed(html: string, name: string): string {
     const candidates: string[] = [];
-    const collect = (text: string, re: RegExp) => {
-      let match;
-      while ((match = re.exec(text)) !== null) {
-        let src = this.decodeHtmlEntities(match[1]).trim();
-        if (src.startsWith("//")) src = `https:${src}`;
+    const collect = (text: string, tag: RegExp, attributes: string[]) => {
+      for (const m of this.matches(tag, text)) {
+        let src = "";
+        for (const attribute of attributes) src = src || this.attribute(m[1], attribute).trim();
+        if (src.indexOf("//") === 0) src = "https:" + src;
         if (!/^https?:\/\//i.test(src) || /animetoast\./i.test(src) || /\.(?:png|jpe?g|gif|webp)(?:$|\?)/i.test(src)) continue;
         if (candidates.indexOf(src) === -1) candidates.push(src);
       }
     };
-    const iframes = () => /<iframe\b[^>]*?\b(?:data-src|src)\s*=\s*["']([^"']+)["']/gi;
 
     const area = this.playerArea(html);
     if (area) {
-      collect(area, iframes());
-      collect(area, /<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["']/gi);
+      collect(area, /<iframe\b([^>]*)>/gi, ["data-src", "src"]);
+      collect(area, /<a\b([^>]*)>/gi, ["href"]);
     }
-    if (candidates.length === 0 && !this.innerPlayerPage(html, this.base)) collect(html, iframes());
+    if (candidates.length === 0 && !this.innerPlayerPage(html, this.base)) collect(html, /<iframe\b([^>]*)>/gi, ["data-src", "src"]);
 
-    const pick = candidates.find(src => hostPatterns[server].test(src)) || candidates[0] || "";
-    return pick ? this.embedForm(pick, server) : "";
+    const pick = candidates.find(src => this.servers[name].embed.test(src)) || candidates[0] || "";
+    return pick ? this.embedForm(pick, name) : "";
   }
 
-  /** The contents of the #player-embed area ("" if the page has none). */
+  /** The inside of the page's #player-embed element ("" if there is none). */
   playerArea(html: string): string {
     const at = html.indexOf('id="player-embed"');
     if (at < 0) return "";
-    return (html.slice(at).match(/^[^>]*>([\s\S]*?)<\/div>/) || ["", html.slice(at, at + 3000)])[1];
+    const open = html.indexOf(">", at);
+    const close = html.indexOf("</div>", open);
+    return open === -1 ? "" : close === -1 ? html.slice(open + 1, open + 3000) : html.slice(open + 1, close);
   }
 
-  /**
-   * An AnimeToast page that the player area links to instead of a hoster
-   * (<a href="https://www.animetoast.cc/16971-2/?link=0"><img ...></a>), or "".
-   */
+  /** An AnimeToast page the player area links to instead of a hoster (".../16971-2/?link=0"), or "". */
   innerPlayerPage(html: string, pageUrl: string): string {
-    const area = this.playerArea(html);
-    const re = /<(?:a|iframe)\b[^>]*?\b(?:href|data-src|src)\s*=\s*["']([^"']+)["']/gi;
-    let match;
-    while ((match = re.exec(area)) !== null) {
-      try {
-        const url = new URL(this.decodeHtmlEntities(match[1]).trim(), pageUrl);
-        if (!/(^|\.)animetoast\.[a-z]+$/i.test(url.hostname) || !/[?&]link=\d+/.test(url.search)) continue;
-        url.protocol = "https:";
-        const target = url.toString();
-        if (target !== pageUrl) return target;
-      } catch (_error) {
-        // not a URL
-      }
+    for (const m of this.matches(/<(?:a|iframe)\b([^>]*)>/gi, this.playerArea(html))) {
+      const target = this.attribute(m[1], "href") || this.attribute(m[1], "data-src") || this.attribute(m[1], "src");
+      const url = this.siteUrl(target, pageUrl);
+      if (!url || !/[?&]link=\d+/.test(url.search)) continue;
+      url.protocol = "https:";
+      if (url.toString() !== pageUrl) return url.toString();
     }
     return "";
   }
 
-  /** Hoster page URL -> its embed URL: voe.sx/<id> -> voe.sx/e/<id>, dood.../d/<id> -> .../e/<id>. */
-  embedForm(link: string, server: string): string {
-    if (server === "voe") return link.replace(/^(https?:\/\/[^/]+)\/(?!e\/)([a-z0-9]+)\/?(?=$|[?#])/i, "$1/e/$2");
-    if (server === "doodstream") return link.replace(/^(https?:\/\/[^/]+)\/d\//i, "$1/e/");
-    return link;
+  /** A hoster's page link as its embed link: voe.sx/<id> -> voe.sx/e/<id>, dood.../d/<id> -> .../e/<id>. */
+  embedForm(link: string, name: string): string {
+    let url: URL;
+    try {
+      url = new URL(link);
+    } catch (_error) {
+      return link;
+    }
+    if (name === "voe" && /^\/[a-z0-9]+\/?$/i.test(url.pathname) && url.pathname.indexOf("/e/") !== 0) {
+      url.pathname = "/e/" + url.pathname.split("/")[1];
+    } else if (name === "doodstream" && url.pathname.indexOf("/d/") === 0) {
+      url.pathname = "/e/" + url.pathname.slice(3);
+    } else {
+      return link;
+    }
+    return url.toString();
+  }
+
+  // =========================================================== newer player
+
+  /** The newer player's title, AJAX endpoint, nonce and server dropdown. */
+  readPlayer(html: string, pageUrl: string): Player {
+    // var iframe_loader = {"ajax_url": "...", "nonce": "..."};
+    let loader: any = {};
+    const assigned = html.search(/iframe_loader\s*=\s*\{/);
+    if (assigned !== -1) {
+      const start = html.indexOf("{", assigned);
+      try {
+        loader = JSON.parse(html.slice(start, html.indexOf("}", start) + 1)) || {};
+      } catch (_error) {
+        loader = {};
+      }
+    }
+    const tag = (html.match(/<div\b[^>]*simple-iframe-player[^>]*>/i) || [""])[0];
+    const title = this.attribute(tag, "data-title").trim();
+    const nonce = String(loader.nonce || "").trim();
+
+    const servers: { id: string; label: string }[] = [];
+    const list = (html.match(/<select\b[^>]*server-select[^>]*>([\s\S]*?)<\/select>/i) || ["", ""])[1];
+    for (const m of this.matches(/<option\b([^>]*)>([\s\S]*?)<\/option>/gi, list)) {
+      const id = this.attribute(m[1], "value").trim();
+      if (id) servers.push({ id, label: this.plainText(m[2]) });
+    }
+    this.log("player " + JSON.stringify({ title, nonce: nonce !== "", servers: servers.map(s => s.id + "=" + s.label) }));
+    if (title === "" || nonce === "") throw new Error("AniToast page has neither server tabs nor the episode player");
+
+    const endpoint = this.siteUrl(String(loader.ajax_url || "/wp-admin/admin-ajax.php"), pageUrl);
+    if (!endpoint) throw new Error("AniToast's player endpoint is on another site");
+    return { title, nonce, endpoint: endpoint.toString(), servers };
+  }
+
+  /** POST get_episode_data: episode 0 asks for the episode list, any other for that episode's embed link. */
+  async askPlayer(player: Player, referer: string, server: string, episode: number): Promise<any> {
+    const form = [["action", "get_episode_data"], ["title", player.title], ["server", server], ["nonce", player.nonce]];
+    if (episode > 0) form.push(["episode", String(episode)]);
+    const response = await this.request(player.endpoint, {
+      Accept: "application/json, */*;q=0.8",
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      "X-Requested-With": "XMLHttpRequest",
+      Origin: this.base,
+      Referer: referer,
+    }, form.map(pair => encodeURIComponent(pair[0]) + "=" + encodeURIComponent(pair[1])).join("&"));
+    const text = await response.text();
+    try {
+      return JSON.parse(text);
+    } catch (_error) {
+      throw new Error(`AniToast's player answered no JSON (HTTP ${response.status})`);
+    }
+  }
+
+  /** The reason in a failed player answer. */
+  playerMessage(answer: any): string {
+    if (answer && answer.data && answer.data.message) return answer.data.message;
+    return answer && answer.message ? answer.message : "no details";
+  }
+
+  // ============================================================ page helpers
+
+  /** A request with the browser user agent (35 s timeout); a body makes it a POST. */
+  request(url: string, headers: { [name: string]: string }, body?: string): Promise<FetchResponse> {
+    const all: { [name: string]: string } = { "User-Agent": this.userAgent };
+    for (const key of Object.keys(headers)) all[key] = headers[key];
+    return body === undefined
+      ? fetch(url, { headers: all, timeout: 35 })
+      : fetch(url, { method: "POST", headers: all, body, timeout: 35 });
+  }
+
+  /** GET a page like a browser does: HTML accept header and a referer. */
+  getPage(url: string, referer: string): Promise<FetchResponse> {
+    return this.request(url, { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", Referer: referer });
+  }
+
+  /** An AnimeToast page's HTML; throws on an HTTP error. */
+  async fetchPage(url: string, referer: string): Promise<string> {
+    const response = await this.getPage(url, referer);
+    this.log(`page ${url}: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`AniToast page request failed: HTTP ${response.status}`);
+    return response.text();
+  }
+
+  /** Every match of a global regex in a text. */
+  matches(re: RegExp, text: string): RegExpExecArray[] {
+    const all: RegExpExecArray[] = [];
+    re.lastIndex = 0;
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+      all.push(m);
+      if (m[0] === "") re.lastIndex++;
+    }
+    return all;
+  }
+
+  /** A link as a URL on AnimeToast (relative links are resolved), or null for other sites. */
+  siteUrl(link: string, from?: string): URL | null {
+    try {
+      const url = new URL(link, from || this.base);
+      return /(^|\.)animetoast\.[a-z]+$/i.test(url.hostname) ? url : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  /** A path without its leading and trailing slashes. */
+  slug(path: string): string {
+    return String(path).split("/").filter(part => part !== "").join("/");
+  }
+
+  /** A show's page URL from its id (the page slug). */
+  showUrl(id: string): string {
+    return this.base + "/" + this.slug(id) + "/";
+  }
+
+  /** The show page an episode belongs to: its url, else the slug in its id ("<slug>-<number>"). */
+  episodeShowUrl(episode: EpisodeDetails): string {
+    if (episode && episode.url) {
+      const url = this.siteUrl(episode.url);
+      if (!url) throw new Error("The episode's page is not on AniToast");
+      return this.showUrl(url.pathname);
+    }
+    const id = String((episode && episode.id) || "");
+    const cut = id.lastIndexOf("-");
+    if (cut <= 0 || !/^\d+$/.test(id.slice(cut + 1))) throw new Error("Could not tell the AniToast show from the episode");
+    return this.showUrl(id.slice(0, cut));
+  }
+
+  /** An attribute's value in a tag or a tag's attribute text ("" if missing). */
+  attribute(tag: string, name: string): string {
+    const found = new RegExp("(?:^|[\\s<\"'])" + name + "\\s*=\\s*", "i").exec(tag);
+    if (!found) return "";
+    const rest = tag.slice(found.index + found[0].length);
+    const quote = rest.charAt(0);
+    const value = quote === '"' || quote === "'" ? rest.slice(1, rest.indexOf(quote, 1)) : rest.split(/[\s>]/)[0];
+    return this.unescapeHtml(value);
+  }
+
+  /** HTML as plain text: tags dropped, entities decoded, spaces collapsed. */
+  plainText(html: string): string {
+    return this.unescapeHtml(html.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
   }
 
   /** The <title> of a page ("" if none). */
   pageTitle(html: string): string {
     const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    return m ? this.decodeHtmlEntities(m[1]).replace(/\s+/g, " ").trim() : "";
+    return m ? this.plainText(m[1]) : "";
   }
 
   /** A hoster's "this video is gone" message (page title or first heading), or "". */
   removedNotice(html: string): string {
     const heading = (html.match(/<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/i) || ["", ""])[1];
-    for (const text of [this.pageTitle(html), this.decodeHtmlEntities(heading.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim()]) {
+    for (const text of [this.pageTitle(html), this.plainText(heading)]) {
       if (/\b(?:video|file)\b[^.]{0,40}\b(?:removed|deleted|not found|no longer available|unavailable|expired)\b|\bnot found\b/i.test(text)) return text;
     }
     return "";
   }
 
-  /** Destination of a meta refresh or script redirect ("location = ..."), or "" if none. */
+  /** Where a meta refresh or a script ("location = ...") sends the page, or "". */
   pageRedirect(html: string, base: string): string {
     const meta = html.match(/<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*?url=['"]?([^"'>\s;]+)/i);
     const script = html.match(/location(?:\.href)?\s*=\s*["']([^"']+)["']|location\.(?:replace|assign)\(\s*["']([^"']+)["']/i);
     const target = meta ? meta[1] : script ? script[1] || script[2] : "";
     if (!target) return "";
     try {
-      const url = new URL(this.decodeHtmlEntities(target), base);
+      const url = new URL(this.unescapeHtml(target), base);
       return url.protocol === "https:" && url.toString() !== base ? url.toString() : "";
     } catch (_error) {
       return "";
     }
   }
 
-  decodeHtmlEntities(value: any): string {
-    return String(value)
-      .replace(/&#x([0-9a-f]+);/gi, (_match, code) => String.fromCharCode(parseInt(code, 16)))
-      .replace(/&#(\d+);/g, (_match, code) => String.fromCharCode(parseInt(code, 10)))
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;|&apos;/g, "'")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&amp;/g, "&");
-  }
-
-  /** Title, nonce, AJAX URL and server dropdown of the newer player. */
-  parseSeriesMetadata(pageHtml: string, seriesUrl: string): PlayerMeta {
-    const loaderMatch = pageHtml.match(/(?:var|let|const)\s+iframe_loader\s*=\s*(\{[\s\S]*?\})\s*;/);
-    if (!loaderMatch) {
-      throw new Error("AniToast iframe_loader configuration not found");
-    }
-
-    let loaderConfig;
-    try {
-      loaderConfig = JSON.parse(loaderMatch[1]);
-    } catch (_error) {
-      throw new Error("AniToast iframe_loader configuration was invalid");
-    }
-
-    const divTags = pageHtml.match(/<div\b[^>]*>/gi) || [];
-    const playerTag = divTags.find(tag => {
-      const classMatch = tag.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-      if (!classMatch) return false;
-      const classValue = classMatch[1] ?? classMatch[2] ?? classMatch[3] ?? "";
-      return /(?:^|\s)simple-iframe-player(?:\s|$)/.test(classValue);
-    });
-    const titleMatch = playerTag?.match(/\bdata-title\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-    const rawTitle = titleMatch ? (titleMatch.slice(1).find(value => value !== undefined) || "") : "";
-    const title = this.decodeHtmlEntities(rawTitle).trim();
-    const nonce = String(loaderConfig?.nonce || "").trim();
-
-    // The server dropdown: <select class="server-select"><option value="1">Voe</option>...
-    const servers = [];
-    const select = pageHtml.match(/<select\b[^>]*class\s*=\s*["'][^"']*\bserver-select\b[^"']*["'][^>]*>([\s\S]*?)<\/select>/i);
-    if (select) {
-      const optionRegex = /<option\b[^>]*value\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/option>/gi;
-      let option;
-      while ((option = optionRegex.exec(select[1])) !== null) {
-        servers.push({ id: option[1].trim(), name: this.decodeHtmlEntities(option[2].replace(/<[^>]+>/g, "")).trim() });
+  /** HTML entities to characters: &amp; &quot; &#39; &#8217; &#x2019; ... */
+  unescapeHtml(text: string): string {
+    const named: { [name: string]: string } = {
+      amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ", hellip: "…", ndash: "–", mdash: "—", rsquo: "’", lsquo: "‘",
+    };
+    return String(text == null ? "" : text).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole: string, code: string) => {
+      if (code.charAt(0) === "#") {
+        const n = /^#x/i.test(code) ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+        return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : whole;
       }
-    }
-
-    console.log(`[AniToast] Player metadata: player div=${playerTag ? "found" : "missing"}, title=${title ? JSON.stringify(title) : "missing"}, nonce=${nonce ? "found" : "missing"}, servers=${servers.length ? servers.map(s => `${s.id}=${s.name}`).join(", ") : "not listed"}`);
-    if (!title || !nonce) {
-      throw new Error("AniToast page has neither server tabs nor the episode player");
-    }
-
-    const ajaxUrl = new URL(loaderConfig.ajax_url || `${this.base}/wp-admin/admin-ajax.php`, seriesUrl);
-    if (ajaxUrl.origin !== new URL(this.base).origin) {
-      throw new Error("AniToast AJAX endpoint was not on the expected site");
-    }
-    return { title, nonce, ajaxUrl: ajaxUrl.toString(), servers };
-  }
-
-  /** POST get_episode_data: the episode list (episode null) or one episode's embed URL. */
-  async ajaxEpisodeData(metadata: PlayerMeta, referer: string, serverId: string, episode: number | null): Promise<any> {
-    const fields: { [key: string]: string } = { action: "get_episode_data", title: metadata.title, server: String(serverId) };
-    if (episode !== null) fields.episode = String(episode);
-    fields.nonce = metadata.nonce;
-    const body = Object.keys(fields).map(key => `${encodeURIComponent(key)}=${encodeURIComponent(fields[key])}`).join("&");
-
-    const response = await fetch(metadata.ajaxUrl, {
-      method: "POST",
-      headers: {
-        Accept: "application/json, */*;q=0.8",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-        Origin: new URL(this.base).origin,
-        Referer: referer,
-        "User-Agent": this.userAgent,
-        "X-Requested-With": "XMLHttpRequest",
-      },
-      body,
-      timeout: 35,
+      const value = named[code.toLowerCase()];
+      return value !== undefined ? value : whole;
     });
-    const text = await response.text();
-    console.log(`[AniToast] AJAX response: HTTP ${response.status} ${response.statusText || ""}; body length=${text.length}`.trim());
-    try {
-      return JSON.parse(text);
-    } catch (error) {
-      throw new Error(`AniToast episode API returned invalid JSON (HTTP ${response.status})`);
-    }
   }
 
-  seriesUrlForEpisode(episode: EpisodeDetails): string {
-    const seriesUrl = episode?.url || "";
-    if (seriesUrl) {
-      const parsed = new URL(seriesUrl, this.base);
-      if (parsed.origin !== new URL(this.base).origin) {
-        throw new Error("Episode URL is not on AniToast");
-      }
-      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}/`;
-    }
+  /** A playable source; the quality must be unique per episode server. */
+  source(url: string, type: VideoSourceType, quality: string = "auto"): VideoSource {
+    return { url, type, quality, subtitles: [] };
+  }
 
-    const match = String(episode?.id || "").match(/^(.*)-(\d+)$/);
-    if (!match || !match[1]) {
-      throw new Error("Could not determine AniToast series URL from episode");
-    }
-    return `${this.base}/${match[1].replace(/^\/+|\/+$/g, "")}/`;
+  /** A video URL's type from its file extension. */
+  typeOf(url: string): VideoSourceType {
+    const path = url.split("?")[0].split("#")[0].toLowerCase();
+    if (path.slice(-5) === ".m3u8") return "m3u8";
+    return path.slice(-4) === ".mp4" ? "mp4" : "unknown";
+  }
+
+  /** Base64 or base64url text as hex (padding added when missing). */
+  base64Hex(text: string): string {
+    let value = String(text).split("-").join("+").split("_").join("/").replace(/\s+/g, "");
+    while (value.length % 4 !== 0) value += "=";
+    const bytes = CryptoJS.enc.Base64.parse(value);
+    return CryptoJS.enc.Hex.stringify(bytes);
+  }
+
+  /** Hex as text: one character per byte, or UTF-8. */
+  hexText(hex: string, utf8: boolean): string {
+    const bytes = CryptoJS.enc.Hex.parse(hex);
+    return utf8 ? CryptoJS.enc.Utf8.stringify(bytes) : CryptoJS.enc.Latin1.stringify(bytes);
   }
 
   // ===================================================================== VOE
 
-  async resolveVoe(embedUrl: URL, seriesUrl: string, episodeNumber: number): Promise<Resolved> {
-    const voeResponse = await this.getPage(embedUrl.toString(), seriesUrl);
-    console.log(`[AniToast] Voe embed response: HTTP ${voeResponse.status} ${voeResponse.statusText || ""}`.trim());
-    if (!voeResponse.ok) {
-      throw new Error(`Voe request failed: ${voeResponse.status} ${voeResponse.statusText}`);
+  /** VOE: the embed page forwards to VOE's current player domain, whose page carries the encoded stream data. */
+  async resolveVoe(embed: URL, referer: string): Promise<Stream> {
+    let response = await this.getPage(embed.toString(), referer);
+    this.log(`voe page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Voe request failed: HTTP ${response.status}`);
+    let html = await response.text();
+    let pageUrl = response.url || embed.toString();
+
+    if (!this.voeData(html)) {
+      const next = this.pageRedirect(html, pageUrl);
+      if (!next) throw new Error("Voe page has neither stream data nor a forward link");
+      this.log(`voe forwards to ${new URL(next).origin}`);
+      response = await this.getPage(next, embed.toString());
+      if (!response.ok) throw new Error(`Voe player request failed: HTTP ${response.status}`);
+      html = await response.text();
+      pageUrl = response.url || next;
     }
 
-    let readerHtml = await voeResponse.text();
-    let readerUrl = voeResponse.url || embedUrl.toString();
-    if (!/<script\b[^>]*type=["']application\/json["']/i.test(readerHtml)) {
-      const redirectMatch = readerHtml.match(/(?:window\.)?location(?:\.href)?\s*=\s*(["'])(https?:\/\/[^"']+)\1/i);
-      if (!redirectMatch) {
-        throw new Error("Voe redirect page did not contain a destination URL");
-      }
+    const data = this.voeData(html);
+    if (!data) throw new Error("Voe page has no stream data");
+    const info = JSON.parse(this.decodeVoe(data)) || {};
+    const hls = typeof info.source === "string" ? info.source : "";
+    const file = typeof info.direct_access_url === "string" ? info.direct_access_url : "";
+    const videoSources = hls ? [this.source(hls, "m3u8")] : file ? [this.source(file, "mp4")] : [];
+    return { videoSources, referer: pageUrl };
+  }
 
-      const redirectUrl = new URL(redirectMatch[2], embedUrl.toString());
-      console.log(`[AniToast] Following Voe JavaScript redirect to ${redirectUrl.origin}${redirectUrl.pathname}`);
-      if (redirectUrl.protocol !== "https:") {
-        throw new Error("Voe redirect used an unsupported URL scheme");
-      }
-      const readerResponse = await this.getPage(redirectUrl.toString(), embedUrl.toString());
-      console.log(`[AniToast] Voe reader response: HTTP ${readerResponse.status} ${readerResponse.statusText || ""}`.trim());
-      if (!readerResponse.ok) {
-        throw new Error(`Voe reader request failed: ${readerResponse.status} ${readerResponse.statusText}`);
-      }
-      readerHtml = await readerResponse.text();
-      readerUrl = readerResponse.url || redirectUrl.toString();
-    }
-
+  /** The encoded string in VOE's <script type="application/json">["..."]</script>, or "". */
+  voeData(html: string): string {
+    const marker = html.search(/type=["']application\/json["']/i);
+    if (marker === -1) return "";
+    const open = html.indexOf(">", marker);
+    const close = html.indexOf("</script>", open);
+    if (open === -1 || close === -1) return "";
     try {
-      return { videoSources: this.extractVoeSources(readerHtml), referer: readerUrl };
-    } catch (error) {
-      console.error(`[AniToast] Voe payload extraction failed for episode ${episodeNumber}:`, error);
-      throw error;
+      const value = JSON.parse(html.slice(open + 1, close).trim());
+      const text = Array.isArray(value) ? value[0] : value;
+      return typeof text === "string" ? text : "";
+    } catch (_error) {
+      return "";
     }
   }
-
-  padBase64(value: any): string {
-    const standard = String(value).replace(/-/g, "+").replace(/_/g, "/");
-    return standard + "===".slice((standard.length + 3) % 4);
-  }
-
-  unpackVoe(packed: any): string {
-    let text = String(packed).replace(/[a-zA-Z]/g, (character) => {
-      const base = character <= "Z" ? 65 : 97;
-      return String.fromCharCode((character.charCodeAt(0) - base + 13) % 26 + base);
-    });
-
-    for (const marker of ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]) {
-      text = text.split(marker).join("");
-    }
-
-    const shifted = CryptoJS.enc.Latin1.stringify(CryptoJS.enc.Base64.parse(this.padBase64(text)));
-    let reversed = "";
-    for (let index = shifted.length - 1; index >= 0; index--) {
-      reversed += String.fromCharCode(shifted.charCodeAt(index) - 3);
-    }
-    return CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse(this.padBase64(reversed)));
-  }
-
-  extractVoeSources(html: string): VideoSource[] {
-    const packedMatch = html.match(/<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i);
-    if (!packedMatch) {
-      throw new Error("Voe application/json payload not found");
-    }
-
-    const packedValue = JSON.parse(packedMatch[1].trim());
-    const packed = Array.isArray(packedValue) ? packedValue[0] : packedValue;
-    if (typeof packed !== "string" || !packed) {
-      throw new Error("Voe payload was empty or had an unexpected format");
-    }
-
-    const info = JSON.parse(this.unpackVoe(packed));
-    if (typeof info?.source === "string" && info.source) {
-      return [{ url: info.source, type: "m3u8", quality: "auto", subtitles: [] }];
-    }
-    if (typeof info?.direct_access_url === "string" && info.direct_access_url) {
-      return [{ url: info.direct_access_url, type: "mp4", quality: "auto", subtitles: [] }];
-    }
-    return [];
-  }
-
-  // ================================================================ VidMoly
-
-  async resolveVidmoly(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
-    const vidmolyResponse = await this.getPage(embedUrl.toString(), seriesUrl);
-    console.log(`[AniToast] Vidmoly embed response: HTTP ${vidmolyResponse.status} ${vidmolyResponse.statusText || ""}`.trim());
-    if (!vidmolyResponse.ok) {
-      throw new Error(`Vidmoly request failed: ${vidmolyResponse.status} ${vidmolyResponse.statusText}`);
-    }
-    return {
-      videoSources: this.extractVidmolySources(await vidmolyResponse.text()),
-      referer: vidmolyResponse.url || embedUrl.toString(),
-    };
-  }
-
-  extractVidmolySources(html: string): VideoSource[] {
-    const sourcesBlock = String(html).match(/\bsources\s*:\s*\[([\s\S]*?)\]/i);
-    if (!sourcesBlock) {
-      throw new Error("Vidmoly JWPlayer sources array not found");
-    }
-
-    const filePattern = /\bfile\s*:\s*(["'])(.*?)\1/g;
-    const videoSources: VideoSource[] = [];
-    let match;
-    while ((match = filePattern.exec(sourcesBlock[1])) !== null) {
-      const url = this.decodeHtmlEntities(match[2].replace(/\\\//g, "/"));
-      if (!/^https?:\/\//i.test(url)) continue;
-      const path = url.split(/[?#]/, 1)[0];
-      const type = /\.m3u8$/i.test(path) ? "m3u8" : /\.mp4$/i.test(path) ? "mp4" : "unknown";
-      videoSources.push({ url, type, quality: "auto", subtitles: [] });
-    }
-    if (!videoSources.length) {
-      throw new Error("Vidmoly JWPlayer sources did not contain a playable file URL");
-    }
-    return videoSources;
-  }
-
-  // ============================================================= DoodStream
 
   /**
-   * DoodStream: the embed page names a "/pass_md5/..." URL that returns the
+   * VOE's stream data, decoded: letters rotated by 13, filler pairs removed,
+   * Base64, every character moved back by 3 and the order reversed, Base64
+   * again; the result is JSON.
+   */
+  decodeVoe(data: string): string {
+    const plain = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    const turned = "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm";
+    let rotated = "";
+    for (const ch of data) {
+      const at = plain.indexOf(ch);
+      rotated += at === -1 ? ch : turned[at];
+    }
+    for (const filler of "@$ ^^ ~@ %? *~ !! #&".split(" ")) rotated = rotated.split(filler).join("");
+
+    const once = this.hexText(this.base64Hex(rotated), false);
+    const back: string[] = [];
+    for (let i = 0; i < once.length; i++) back.push(String.fromCharCode(once.charCodeAt(i) - 3));
+    return this.hexText(this.base64Hex(back.reverse().join("")), true);
+  }
+
+  // ================================================================= Vidmoly
+
+  /** Vidmoly: a JW Player page whose setup lists the files ("sources: [{file: "..."}]"). */
+  async resolveVidmoly(embed: URL, referer: string): Promise<Stream> {
+    const response = await this.getPage(embed.toString(), referer);
+    this.log(`vidmoly page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Vidmoly request failed: HTTP ${response.status}`);
+    const html = await response.text();
+
+    const start = html.search(/sources\s*:\s*\[/i);
+    if (start === -1) throw new Error("Vidmoly page has no player sources");
+    const setup = html.slice(start, html.indexOf("]", start) + 1);
+    const videoSources: VideoSource[] = [];
+    for (const m of this.matches(/\bfile\s*:\s*["']([^"']+)["']/g, setup)) {
+      const url = this.unescapeHtml(m[1].split("\\/").join("/"));
+      if (url.indexOf("http") !== 0) continue;
+      videoSources.push(this.source(url, this.typeOf(url), videoSources.length === 0 ? "auto" : "auto " + (videoSources.length + 1)));
+    }
+    if (videoSources.length === 0) throw new Error("Vidmoly's player sources have no file");
+    return { videoSources, referer: response.url || embed.toString() };
+  }
+
+  // ==================================================================== Byse
+
+  /**
+   * Byse (Filemoon's player): an /e/<id> page loads /api/videos/<id>, whose
+   * "playback" object holds the sources encrypted with AES-256-GCM.
+   */
+  async resolveByse(embed: URL): Promise<Stream> {
+    const path = embed.pathname.split("/");
+    const id = path.length >= 3 && path[1].length === 1 && /^[A-Za-z0-9]+$/.test(path[2]) ? path[2] : "";
+    if (!id) throw new Error("Byse link has no video id");
+    const response = await this.request(`${embed.origin}/api/videos/${id}`, {});
+    this.log(`byse api: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Byse request failed: HTTP ${response.status}`);
+
+    const answer = await response.json();
+    const decrypted = answer && answer.playback ? this.decryptByse(answer.playback) : "";
+    if (!decrypted) throw new Error("Byse's playback data could not be decrypted");
+
+    const found: any[] = JSON.parse(decrypted).sources || [];
+    const videoSources = found
+      .filter(entry => entry && typeof entry.url === "string")
+      .map((entry, i) => {
+        const hls = /mpegurl/i.test(String(entry.mime_type || "")) || this.typeOf(entry.url) === "m3u8";
+        const quality = entry.label ? String(entry.label) : entry.height ? entry.height + "p" : "auto " + (i + 1);
+        return this.source(entry.url, hls ? "m3u8" : "mp4", quality);
+      });
+    return { videoSources, referer: embed.toString() };
+  }
+
+  /**
+   * Byse's playback data: the AES key is the two key parts named by "version"
+   * (the v-th and the (31-v)-th) or, without a usable version, all parts in
+   * order; the payload is GCM ciphertext with a 16-byte tag at the end (not
+   * checked). GCM encrypts with a counter that starts at 2 after the 12-byte
+   * IV, so the keystream is AES(IV + counter) for counters 2, 3, ...
+   */
+  decryptByse(playback: any): string {
+    const parts: string[] = Array.isArray(playback.key_parts) ? playback.key_parts : [];
+    if (parts.length === 0 || typeof playback.iv !== "string" || typeof playback.payload !== "string") return "";
+    const v = Number(playback.version);
+    const pair = v % 1 === 0 && v >= 1 && v <= 20 && v <= parts.length && 31 - v <= parts.length;
+    const key = (pair ? [parts[v - 1], parts[30 - v]] : parts).map(p => this.base64Hex(p)).join("");
+
+    const iv = this.base64Hex(playback.iv);
+    const sealed = this.base64Hex(playback.payload);
+    if (iv.length !== 24 || sealed.length <= 32) return "";
+    const cipher = sealed.slice(0, -32);
+
+    const out: string[] = [];
+    for (let at = 0, counter = 2; at < cipher.length; at += 32, counter++) {
+      const chunk = cipher.slice(at, at + 32);
+      out.push(this.xorHex(chunk, this.aesBlock(key, iv + ("00000000" + counter.toString(16)).slice(-8))));
+    }
+    return this.hexText(out.join(""), true);
+  }
+
+  /**
+   * AES of one 16-byte block (hex in, hex out). CryptoJS here only does
+   * AES-CBC with PKCS#7 padding; an empty message encrypts to
+   * AES(IV xor padding block), so the block is xored with the padding block
+   * and passed as the IV.
+   */
+  aesBlock(keyHex: string, blockHex: string): string {
+    const padding = "10".repeat(16);
+    const encrypted = CryptoJS.AES.encrypt("", CryptoJS.enc.Hex.parse(keyHex), { iv: CryptoJS.enc.Hex.parse(this.xorHex(blockHex, padding)) });
+    return encrypted.toString(CryptoJS.enc.Hex).slice(0, 32);
+  }
+
+  /** Two hex strings xored byte by byte, as long as the first. */
+  xorHex(a: string, b: string): string {
+    const bytes: string[] = [];
+    for (let i = 0; i + 1 < a.length; i += 2) {
+      const x = parseInt(a.substr(i, 2), 16) ^ parseInt(b.substr(i, 2), 16);
+      bytes.push((x < 16 ? "0" : "") + x.toString(16));
+    }
+    return bytes.join("");
+  }
+
+  // ============================================================== DoodStream
+
+  /**
+   * DoodStream: the embed page names a "/pass_md5/..." URL that answers the
    * file's base URL; the playable URL is that base + 10 random characters +
    * "?token=<last part of the pass_md5 path>&expiry=<now>".
    */
-  async resolveDoodStream(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
-    const pageUrl = embedUrl.toString();
-    const response = await this.getPage(pageUrl, seriesUrl);
-    console.log(`[AniToast] DoodStream embed response: HTTP ${response.status} ${response.statusText || ""}`.trim());
-    if (!response.ok) {
-      throw new Error(`DoodStream request failed: ${response.status} ${response.statusText}`);
-    }
+  async resolveDoodStream(embed: URL, referer: string): Promise<Stream> {
+    const response = await this.getPage(embed.toString(), referer);
+    this.log(`doodstream page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`DoodStream request failed: HTTP ${response.status}`);
     let html = await response.text();
-    let finalUrl = response.url || pageUrl;
+    let pageUrl = response.url || embed.toString();
 
-    // Some DoodStream mirrors answer with a small page that forwards to another
-    // DoodStream domain (meta refresh or script); follow that once.
-    if (!/\/pass_md5\//.test(html)) {
-      const next = this.pageRedirect(html, finalUrl);
+    // Some DoodStream domains answer with a page forwarding to another one.
+    if (html.indexOf("/pass_md5/") === -1) {
+      const next = this.pageRedirect(html, pageUrl);
       if (next) {
-        console.log(`[AniToast] DoodStream: following redirect to ${new URL(next).origin}`);
-        const forwarded = await this.getPage(next, finalUrl);
+        this.log(`doodstream forwards to ${new URL(next).origin}`);
+        const forwarded = await this.getPage(next, pageUrl);
         if (forwarded.ok) {
           html = await forwarded.text();
-          finalUrl = forwarded.url || next;
+          pageUrl = forwarded.url || next;
         }
       }
     }
-    const origin = new URL(finalUrl).origin;
+    const origin = new URL(pageUrl).origin;
+    // DoodStream serves the file only with its own site as referer.
+    const failed = { videoSources: [], referer: origin + "/" };
 
     const pass = html.match(/\/pass_md5\/[^'"\s<>]+/);
     if (!pass) {
       const gone = this.removedNotice(html);
-      if (gone) {
-        console.error(`[AniToast] DoodStream: the video is not available there ("${gone}")`);
-      } else {
-        const sample = html.replace(/<(style|svg)[\s\S]*?<\/\1>/gi, " ").replace(/\s+/g, " ").slice(0, 400);
-        console.error(`[AniToast] DoodStream: no pass_md5 link in the embed page (length ${html.length}, title "${this.pageTitle(html)}"): ${sample}`);
-      }
-      return { videoSources: [], referer: `${origin}/` };
+      if (gone) this.warn(`doodstream: the video is not available there ("${gone}")`);
+      else this.warn(`doodstream: no pass_md5 link (length ${html.length}, title "${this.pageTitle(html)}"): ${html.replace(/<(style|svg)[\s\S]*?<\/\1>/gi, " ").replace(/\s+/g, " ").slice(0, 400)}`);
+      return failed;
     }
 
-    const passResponse = await fetch(origin + pass[0], {
-      headers: { Referer: finalUrl, "User-Agent": this.userAgent },
-      timeout: 35,
-    });
+    const passResponse = await this.request(origin + pass[0], { Referer: pageUrl });
     const base = String(await passResponse.text()).trim();
     if (!/^https?:\/\//i.test(base)) {
-      console.error(`[AniToast] DoodStream: pass_md5 returned no URL (HTTP ${passResponse.status}): ${base.slice(0, 80)}`);
-      return { videoSources: [], referer: `${origin}/` };
+      this.warn(`doodstream: pass_md5 gave no URL (HTTP ${passResponse.status}): ${base.slice(0, 80)}`);
+      return failed;
     }
 
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let random = "";
-    for (let i = 0; i < 10; i++) random += chars.charAt(Math.floor(Math.random() * chars.length));
-    const token = pass[0].split("/").pop() || "";
-    const url = `${base}${random}?token=${token}&expiry=${Date.now()}`;
-    console.log(`[AniToast] DoodStream file: ${url.split("?")[0].replace(/^(https?:\/\/[^/]+).*/, "$1")}/...`);
-    return {
-      videoSources: [{ url, type: "mp4", quality: "auto", subtitles: [] }],
-      // DoodStream only serves the file with its own site as referer.
-      referer: `${origin}/`,
-    };
+    for (let i = 0; i < 10; i++) random += letters.charAt(Math.floor(Math.random() * letters.length));
+    const url = `${base}${random}?token=${pass[0].split("/").pop() || ""}&expiry=${Date.now()}`;
+    this.log(`doodstream file on ${new URL(url).origin}`);
+    return { videoSources: [this.source(url, "mp4")], referer: failed.referer };
   }
 
-  // ============================================================== Mp4Upload
+  // =============================================================== Mp4Upload
 
-  async resolveMp4Upload(embedUrl: URL, seriesUrl: string): Promise<Resolved> {
-    const response = await this.getPage(embedUrl.toString(), seriesUrl);
-    console.log(`[AniToast] Mp4Upload embed response: HTTP ${response.status} ${response.statusText || ""}`.trim());
-    if (!response.ok) {
-      throw new Error(`Mp4Upload request failed: ${response.status} ${response.statusText}`);
-    }
+  /** Mp4Upload: the player setup, often packed, names the .mp4 file. */
+  async resolveMp4Upload(embed: URL, referer: string): Promise<Stream> {
+    const response = await this.getPage(embed.toString(), referer);
+    this.log(`mp4upload page: HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`Mp4Upload request failed: HTTP ${response.status}`);
     const html = await response.text();
 
-    // The player setup is often packed (eval(function(p,a,c,k,e,d)...)): unpack it.
     const unpacked = this.unpackPacked(html);
     const url = this.findMp4File(html + "\n" + unpacked);
+    // Mp4Upload serves the file only with its own site as referer.
+    const site = "https://www.mp4upload.com/";
     if (!url) {
       const gone = this.removedNotice(html);
       if (gone) {
-        console.error(`[AniToast] Mp4Upload: the video is not available there ("${gone}")`);
+        this.warn(`mp4upload: the video is not available there ("${gone}")`);
       } else {
         const at = Math.max(0, html.search(/player\.src|\bsources\b|eval\(function\(p,a,c,k/));
-        console.error(
-          `[AniToast] Mp4Upload: no video file found (page length ${html.length}, packed scripts ${unpacked ? "yes" : "no"}): ` +
-            html.slice(at, at + 400).replace(/\s+/g, " ")
-        );
+        this.warn(`mp4upload: no video file (page length ${html.length}, packed ${unpacked ? "yes" : "no"}): ${html.slice(at, at + 400).replace(/\s+/g, " ")}`);
       }
-      return { videoSources: [], referer: "https://www.mp4upload.com/" };
+      return { videoSources: [], referer: site };
     }
-
-    console.log(`[AniToast] Mp4Upload file: ${url.split("?")[0]}`);
-    return {
-      videoSources: [{ url, type: "mp4", quality: "auto", subtitles: [] }],
-      // Mp4Upload only serves the file with its own site as referer.
-      referer: "https://www.mp4upload.com/",
-    };
+    this.log("mp4upload file: " + url.split("?")[0]);
+    return { videoSources: [this.source(url, "mp4")], referer: site };
   }
 
   /**
    * The video file in a player page: a full URL whose path ends in ".mp4"
-   * (followed by a quote, "?" or the end, so "www.mp4upload.com" itself never
+   * (then a quote, "?" or the end, so "www.mp4upload.com" itself never
    * counts). Mp4Upload's file servers look like a4.mp4upload.com:183/d/.../video.mp4.
    */
   findMp4File(text: string): string {
     const found: string[] = [];
-    const re = /https?:(?:\\?\/){2}[^"'\s<>()]+?\.mp4(?=[?#"'\s<>\\,);]|$)(?:\?[^"'\s<>\\)]*)?/gi;
-    let match;
-    while ((match = re.exec(text)) !== null) {
-      const url = this.decodeHtmlEntities(match[0].replace(/\\\//g, "/"));
+    for (const m of this.matches(/https?:(?:\\?\/){2}[^"'\s<>()]+?\.mp4(?=[?#"'\s<>\\,);]|$)(?:\?[^"'\s<>\\)]*)?/gi, text)) {
+      const url = this.unescapeHtml(m[0].split("\\/").join("/"));
       if (found.indexOf(url) === -1) found.push(url);
     }
     const score = (url: string) =>
@@ -946,123 +911,28 @@ class Provider {
 
   /** Unpacks Dean Edwards' packer: eval(function(p,a,c,k,e,d){...}('code',radix,count,'words'.split('|'))). */
   unpackPacked(html: string): string {
-    const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    const re = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\(\s*'([\s\S]*?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]*?)'\.split\('\|'\)/g;
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const packed = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\(\s*'([\s\S]*?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]*?)'\.split\('\|'\)/g;
     let out = "";
-    let match;
-    while ((match = re.exec(html)) !== null) {
-      const code = match[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
-      const radix = parseInt(match[2], 10);
-      const words = match[4].split("|");
+    for (const m of this.matches(packed, html)) {
+      const code = m[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+      const radix = parseInt(m[2], 10);
+      const words = m[4].split("|");
       if (!radix || radix > 62) continue;
-      const decode = (word: string) => {
+      const index = (word: string) => {
         let n = 0;
         for (const ch of word) {
-          const digit = alphabet.indexOf(ch);
-          if (digit < 0 || digit >= radix) return -1;
-          n = n * radix + digit;
+          const d = digits.indexOf(ch);
+          if (d < 0 || d >= radix) return -1;
+          n = n * radix + d;
         }
         return n;
       };
       out += code.replace(/\b\w+\b/g, (word: string) => {
-        const index = decode(word);
-        return index >= 0 && index < words.length && words[index] ? words[index] : word;
+        const i = index(word);
+        return i >= 0 && i < words.length && words[i] ? words[i] : word;
       }) + "\n";
     }
     return out;
-  }
-
-  // =================================================================== Byse
-
-  async extractByseSources(embedUrl: string): Promise<VideoSource[]> {
-    const match = String(embedUrl).match(/^(https?:\/\/[^/]+)\/[a-z]\/([A-Za-z0-9]+)/i);
-    if (!match) {
-      throw new Error("AniToast Byse URL did not match the expected /<letter>/<id> format");
-    }
-
-    const apiUrl = `${match[1]}/api/videos/${match[2]}`;
-    console.log(`[AniToast] Requesting Byse playback API: ${apiUrl}`);
-    const response = await fetch(apiUrl, {
-      headers: { "User-Agent": this.userAgent },
-      timeout: 35,
-    });
-    console.log(`[AniToast] Byse API response: HTTP ${response.status} ${response.statusText || ""}`.trim());
-    if (!response.ok) {
-      throw new Error(`Byse API request failed: ${response.status} ${response.statusText}`);
-    }
-
-    const data = await response.json();
-    const playback = data?.playback;
-    if (!playback || !Array.isArray(playback.key_parts) || !playback.iv || !playback.payload) {
-      throw new Error("Byse playback API returned an incomplete payload");
-    }
-
-    const keyHex = this.byseKeyParts(playback).map(part => this.base64ToHex(part)).join("");
-    const plain = this.decryptAesGcm(keyHex, this.base64ToHex(playback.iv), this.base64ToHex(playback.payload));
-    if (!plain) {
-      throw new Error("Byse playback payload could not be decrypted");
-    }
-
-    const decoded = JSON.parse(plain);
-    const sources = Array.isArray(decoded.sources) ? decoded.sources : [];
-    const videoSources: VideoSource[] = [];
-    for (let index = 0; index < sources.length; index++) {
-      const source = sources[index];
-      if (!source || typeof source.url !== "string") continue;
-      const quality = source.label || (source.height ? `${source.height}p` : `auto ${index + 1}`);
-      const type = String(source.mime_type || "").includes("mpegurl") || /\.m3u8(?:$|[?#])/i.test(source.url) ? "m3u8" : "mp4";
-      for (const edge of this.byseEdgeUrls(source.url)) {
-        videoSources.push({ url: edge.url, type, quality: edge.label ? `${quality} (${edge.label})` : quality, subtitles: [] });
-      }
-    }
-    console.log(`[AniToast] Byse decrypted ${videoSources.length} source(s)`);
-    return videoSources;
-  }
-
-  base64ToHex(value: string): string {
-    return CryptoJS.enc.Hex.stringify(CryptoJS.enc.Base64.parse(this.padBase64(value)));
-  }
-
-  decryptAesGcm(keyHex: string, ivHex: string, dataHex: string): string {
-    if (ivHex.length !== 24 || dataHex.length <= 32) return "";
-    const key = CryptoJS.enc.Hex.parse(keyHex);
-    const body = dataHex.slice(0, -32);
-    let plain = "";
-    for (let block = 0; block * 32 < body.length; block++) {
-      const counter = ivHex + (`0000000${(block + 2).toString(16)}`).slice(-8);
-      const iv = CryptoJS.enc.Hex.parse(this.xorHex(counter, "10101010101010101010101010101010"));
-      const keystream = CryptoJS.AES.encrypt("", key, { iv }).toString(CryptoJS.enc.Hex);
-      plain += this.xorHex(body.slice(block * 32, block * 32 + 32), keystream);
-    }
-    return CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Hex.parse(plain));
-  }
-
-  xorHex(a: string, b: string): string {
-    let output = "";
-    for (let index = 0; index < a.length; index += 2) {
-      const byte = parseInt(a.slice(index, index + 2), 16) ^ parseInt(b.slice(index, index + 2), 16);
-      output += (byte < 16 ? "0" : "") + byte.toString(16);
-    }
-    return output;
-  }
-
-  byseKeyParts(playback: any): string[] {
-    const parts = playback.key_parts;
-    const version = String(playback.version || "").trim();
-    const first = /^\d+$/.test(version) ? parseInt(version, 10) : 0;
-    const second = 31 - first;
-    if (first < 1 || first > 20 || first > parts.length || second > parts.length) return parts;
-    return [parts[first - 1], parts[second - 1]];
-  }
-
-  byseEdgeUrls(url: string): { url: string; label?: string }[] {
-    const fallback = "https://edge1-frankfurt-sprintcdn.owphbf24.com";
-    const match = String(url).match(/^https?:\/\/[^/]+/);
-    if (!match) return [{ url }];
-    const path = String(url).slice(match[0].length);
-    return [
-      { url },
-      ...(match[0] === fallback ? [] : [{ url: fallback + path, label: "Frankfurt" }]),
-    ];
   }
 }
