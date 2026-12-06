@@ -35,7 +35,7 @@ type Resolved = { videoSources: VideoSource[]; referer: string };
 
 class Provider {
   // Shown in the log lines, so a log tells which version Seanime actually ran.
-  version: string = "1.2.5";
+  version: string = "1.2.6";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
@@ -50,9 +50,22 @@ class Provider {
     mp4upload: /mp4/i,
   };
 
-  // Server ids of the newer player, used when its dropdown has no names
-  // (AnimeToast lists the servers as "1", "2", "3", "4").
+  // Server -> the hoster's host names, to tell which hoster a link leads to.
+  hosterPatterns: { [server: string]: RegExp } = {
+    voe: /voe/i,
+    byse: /byse|filemoon/i,
+    vidmoly: /vidmoly/i,
+    doodstream: /dood|d0o0d|d000d|ds2play|playmogo/i,
+    mp4upload: /mp4upload/i,
+  };
+
+  // The newer player's usual server ids, tried first when its dropdown only
+  // shows numbers ("1", "2", "3", "4").
   defaultServerIds: { [server: string]: string } = { voe: "1", byse: "2", vidmoly: "3", mp4upload: "4" };
+
+  // Newer player: embed links already asked for (page|server id|episode),
+  // so trying the servers of one episode doesn't repeat AJAX requests.
+  playerLinks: { [key: string]: URL | null } = {};
 
   getSettings(): Settings {
     return {
@@ -268,26 +281,62 @@ class Provider {
   /** Newer player: the embed URL from the AJAX endpoint, with the server id from the page's dropdown. */
   async embedFromPlayer(pageHtml: string, requestedServer: string, episodeNumber: number, pageUrl: string): Promise<URL> {
     const metadata = this.parseSeriesMetadata(pageHtml, pageUrl);
+    const notOffered = () =>
+      new Error(`${requestedServer} is not offered for this anime (servers: ${metadata.servers.map(s => s.name).join(", ") || "unknown"})`);
+
+    // A named dropdown says which id is which hoster. Most shows list the
+    // servers only as "1", "2", "3", "4", and the hoster behind a number differs
+    // per show (server 3 is Vidmoly on most, Mp4Upload on some), so then each id
+    // is asked and the one whose link leads to the requested hoster is used.
     const named = metadata.servers.filter(s => !/^\d+$/.test(s.name));
     const listed = named.find(s => this.serverLabels[requestedServer].test(s.name));
-    const knownId = this.defaultServerIds[requestedServer] || "";
-    const serverId = listed
-      ? listed.id
-      : named.length === 0 && knownId && (metadata.servers.length === 0 || metadata.servers.some(s => s.id === knownId))
-        ? knownId
-        : "";
-    if (!serverId) {
-      throw new Error(`${requestedServer} is not offered for this anime (servers: ${metadata.servers.map(s => s.name).join(", ") || "unknown"})`);
+    let candidates: string[];
+    if (listed) {
+      candidates = [listed.id];
+    } else if (named.length > 0) {
+      throw notOffered();
+    } else {
+      const ids = metadata.servers.length > 0 ? metadata.servers.map(s => s.id) : ["1", "2", "3", "4"];
+      const usual = this.defaultServerIds[requestedServer];
+      candidates = usual && ids.indexOf(usual) !== -1 ? [usual, ...ids.filter(id => id !== usual)] : ids;
     }
 
-    console.log(`[AniToast] Requesting AJAX episode data: episode=${episodeNumber}, server=${serverId} (${requestedServer}), title=${JSON.stringify(metadata.title)}`);
-    const ajaxData = await this.ajaxEpisodeData(metadata, pageUrl, serverId, episodeNumber);
-    if (ajaxData?.success !== true || !ajaxData?.data?.url) {
-      const message = ajaxData?.data?.message || ajaxData?.message || "no URL";
-      console.error(`[AniToast] AJAX did not return a ${requestedServer} URL for episode ${episodeNumber}: success=${String(ajaxData?.success)}, message=${message}`);
-      throw new Error(`AniToast could not resolve ${requestedServer} for episode ${episodeNumber}: ${message}`);
+    let lastMessage = "";
+    for (const serverId of candidates) {
+      const url = await this.playerEmbedUrl(metadata, pageUrl, serverId, episodeNumber);
+      if (!url) {
+        lastMessage = `server ${serverId} returned no link`;
+        continue;
+      }
+      if (listed || this.hosterPatterns[requestedServer].test(url.hostname)) {
+        console.log(`[AniToast] Server ${serverId} is ${requestedServer} (${url.hostname})`);
+        return url;
+      }
+      console.log(`[AniToast] Server ${serverId} is ${url.hostname}, not ${requestedServer}`);
     }
-    return new URL(String(ajaxData.data.url), this.base);
+    if (lastMessage && listed) {
+      throw new Error(`AniToast could not resolve ${requestedServer} for episode ${episodeNumber}: ${lastMessage}`);
+    }
+    throw notOffered();
+  }
+
+  /** The embed link AniToast's AJAX gives for one server id and episode (null if none); cached per page. */
+  async playerEmbedUrl(metadata: PlayerMeta, pageUrl: string, serverId: string, episodeNumber: number): Promise<URL | null> {
+    const key = `${pageUrl}|${serverId}|${episodeNumber}`;
+    if (this.playerLinks[key] !== undefined) return this.playerLinks[key];
+    if (Object.keys(this.playerLinks).length > 200) this.playerLinks = {};
+
+    console.log(`[AniToast] Requesting AJAX episode data: episode=${episodeNumber}, server=${serverId}, title=${JSON.stringify(metadata.title)}`);
+    const ajaxData = await this.ajaxEpisodeData(metadata, pageUrl, serverId, episodeNumber);
+    let url: URL | null = null;
+    if (ajaxData?.success === true && ajaxData?.data?.url) {
+      url = new URL(String(ajaxData.data.url), this.base);
+    } else {
+      const message = ajaxData?.data?.message || ajaxData?.message || "no URL";
+      console.log(`[AniToast] AJAX gave no link for server ${serverId}, episode ${episodeNumber}: success=${String(ajaxData?.success)}, message=${message}`);
+    }
+    if (url) this.playerLinks[key] = url;
+    return url;
   }
 
   // ============================================================ page reading
