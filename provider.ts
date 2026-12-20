@@ -97,8 +97,14 @@ class Provider {
       kept = found.filter(r => titles.some((t: string) => this.nameFits(r.title, t)));
       if (kept.length < found.length) this.log(`search: ${found.length - kept.length} result(s) left out, their names don't fit`);
     }
-    if (!options.dub) return kept;
-    return kept.filter(r => r.subOrDub === "dub").concat(kept.filter(r => r.subOrDub !== "dub"));
+    // Sub and dub pages of a show carry the same title, and Seanime keeps the
+    // first of equally good titles: put the wanted version first, and for an
+    // automatic match leave out the other version when the wanted one is there.
+    const want = options.dub ? "dub" : "sub";
+    if (media && media.id) {
+      kept = kept.filter(r => r.subOrDub === want || !kept.some(o => o.subOrDub === want && o.title.toLowerCase() === r.title.toLowerCase()));
+    }
+    return kept.filter(r => r.subOrDub === want).concat(kept.filter(r => r.subOrDub !== want));
   }
 
   /** Whether a show name fits a title: most words shared, or all of its words in it. */
@@ -185,11 +191,16 @@ class Provider {
     this.log(`${name} embed: ${embed.origin}${embed.pathname}`);
     if (embed.protocol !== "https:") throw new Error(`AniToast gave an insecure ${name} link`);
 
+    // AniToast sometimes files a link under the wrong tab (a VOE link in the
+    // FMoon tab): resolve it by the hoster it actually points to.
+    const actual = Object.keys(this.servers).find(k => this.servers[k].host.test(embed.hostname)) || name;
+    if (actual !== name) this.log(`${name} tab holds a ${actual} link, resolving it as ${actual}`);
+
     let stream: Stream;
-    if (name === "voe") stream = await this.resolveVoe(embed, showUrl);
-    else if (name === "byse") stream = await this.resolveByse(embed);
-    else if (name === "vidmoly") stream = await this.resolveVidmoly(embed, showUrl);
-    else if (name === "doodstream") stream = await this.resolveDoodStream(embed, showUrl);
+    if (actual === "voe") stream = await this.resolveVoe(embed, showUrl);
+    else if (actual === "byse") stream = await this.resolveByse(embed);
+    else if (actual === "vidmoly") stream = await this.resolveVidmoly(embed, showUrl);
+    else if (actual === "doodstream") stream = await this.resolveDoodStream(embed, showUrl);
     else stream = await this.resolveMp4Upload(embed, showUrl);
 
     const kinds = stream.videoSources.map(s => s.type).join(", ");
