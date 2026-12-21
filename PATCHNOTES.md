@@ -2,7 +2,11 @@
 
 Online streaming extension for Seanime, for animetoast.cc (German dub and sub).
 
-## 1.0.2 · current
+## 1.0.3 · current
+
+- Minor Fixes
+
+## 1.0.2
 
 ### New hosters
 - Added wherever feasible: Voe, Byse, Vidmoly, DoodStream and Mp4Upload.

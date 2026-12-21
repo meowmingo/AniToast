@@ -39,7 +39,7 @@ type ServerSpec = { label: RegExp; embed: RegExp; host: RegExp; playerId: string
 
 class Provider {
   // Printed in the log, so a log shows which version Seanime actually ran.
-  version: string = "1.2.9";
+  version: string = "1.3.0";
 
   base: string = "https://www.animetoast.cc";
   userAgent: string =
@@ -206,7 +206,30 @@ class Provider {
     const kinds = stream.videoSources.map(s => s.type).join(", ");
     this.log(`${name}: ${stream.videoSources.length} source(s)${kinds ? " " + kinds : ""}`);
     if (stream.videoSources.length === 0) throw new Error(`No playable ${name} video for episode ${number}`);
-    return { server: name, headers: { Referer: stream.referer, "User-Agent": this.userAgent }, videoSources: stream.videoSources };
+    const headers = { Referer: stream.referer, "User-Agent": this.userAgent };
+    // HLS links sometimes hand back an error page instead of a playlist (VOE's CDN especially);
+    // check before offering the server, so Seanime picks another one instead of the player failing.
+    const first = stream.videoSources[0];
+    if (first.type === "m3u8" && !(await this.hlsWorks(first.url, headers))) {
+      this.log(`${name}: stream doesn't answer right now, leaving ${name} out for episode ${number}`);
+      throw new Error(`The ${name} stream isn't available right now. Try another server.`);
+    }
+    return { server: name, headers, videoSources: stream.videoSources };
+  }
+
+  /** The HLS playlist and its first variant both answer as real playlists. */
+  async hlsWorks(url: string, headers: { [k: string]: string }): Promise<boolean> {
+    try {
+      const master = await fetch(url, { headers, timeout: 12 } as any);
+      const text = await master.text();
+      if (!master.ok || text.indexOf("#EXTM3U") === -1) return false;
+      const line = text.split("\n").map((l: string) => l.trim()).find((l: string) => l && l.charAt(0) !== "#");
+      if (!line || !/\.m3u8/i.test(line)) return true;
+      const variant = await fetch(new URL(line, url).toString(), { headers, timeout: 12 } as any);
+      return variant.ok && (await variant.text()).indexOf("#EXTM3U") !== -1;
+    } catch (e) {
+      return false;
+    }
   }
 
   /** Tab layout: the episode's link in the server's tab, then the embed on that link's page. */
